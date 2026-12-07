@@ -93,6 +93,7 @@ enum Message {
     RotateCw,
     RotateCcw,
     ToggleOutline,
+    OpenSearch,
     ToggleSearch,
     SearchInputChanged(String),
     SearchSubmit,
@@ -107,11 +108,13 @@ enum Message {
         key: Key,
         modified_key: Key,
         modifiers: Modifiers,
+        captured: bool,
     },
     ExitApp,
 }
 
-const WHEEL_PAGE_FLIP_DEBOUNCE: Duration = Duration::from_millis(140);
+const WHEEL_PAGE_FLIP_DEBOUNCE: Duration = Duration::from_millis(160);
+const SCROLL_EDGE_SETTLE: Duration = Duration::from_millis(250);
 
 struct GuiApp {
     viewer: PdfViewer,
@@ -119,8 +122,11 @@ struct GuiApp {
     viewport_size: Size,
     page_scroll_id: scrollable::Id,
     password_input_id: text_input::Id,
+    search_input_id: text_input::Id,
     password_prompt: Option<PasswordPrompt>,
     scroll_viewport: Option<scrollable::Viewport>,
+    last_scroll_y: f32,
+    last_scroll_move: Option<Instant>,
     cursor_pos: Point,
     modifiers: Modifiers,
     last_wheel_flip: Option<Instant>,
@@ -142,8 +148,11 @@ impl GuiApp {
             viewport_size: Size::new(1120.0, 800.0),
             page_scroll_id: scrollable::Id::unique(),
             password_input_id: text_input::Id::unique(),
+            search_input_id: text_input::Id::unique(),
             password_prompt: None,
             scroll_viewport: None,
+            last_scroll_y: 0.0,
+            last_scroll_move: None,
             cursor_pos: Point::ORIGIN,
             modifiers: Modifiers::empty(),
             last_wheel_flip: None,
@@ -363,6 +372,10 @@ impl GuiApp {
                 self.rendering = false;
                 match result {
                     Ok(page) => {
+                        let prev_dims = self.current_handle.as_ref().map(|(w, h, _)| (*w, *h));
+                        if prev_dims != Some((page.width, page.height)) {
+                            self.scroll_viewport = None;
+                        }
                         let handle = iced_image::Handle::from_rgba(
                             page.width,
                             page.height,
@@ -424,53 +437,86 @@ impl GuiApp {
             Message::ZoomIn => {
                 let (vw, vh) = self.content_viewport();
                 self.viewer.zoom_by(1.25, vw, vh);
+                self.scroll_viewport = None;
                 return self.request_render_current();
             }
             Message::ZoomOut => {
                 let (vw, vh) = self.content_viewport();
                 self.viewer.zoom_by(0.80, vw, vh);
+                self.scroll_viewport = None;
                 return self.request_render_current();
             }
             Message::SetFit(mode) => {
                 self.viewer.set_fit_mode(mode);
+                self.scroll_viewport = None;
                 return self.request_render_current();
             }
             Message::RotateCw => {
                 self.viewer.rotate_cw();
+                self.scroll_viewport = None;
                 return self.request_render_current();
             }
             Message::RotateCcw => {
                 self.viewer.rotate_ccw();
+                self.scroll_viewport = None;
                 return self.request_render_current();
             }
             Message::ToggleOutline => {
                 self.show_outline = !self.show_outline;
+                self.scroll_viewport = None;
                 if self.viewer.fit_mode() != FitMode::Custom {
                     return self.request_render_current();
                 }
             }
+            Message::OpenSearch => {
+                self.show_search = true;
+                return Task::batch([
+                    text_input::focus(self.search_input_id.clone()),
+                    text_input::select_all(self.search_input_id.clone()),
+                ]);
+            }
             Message::ToggleSearch => {
                 self.show_search = !self.show_search;
+                if self.show_search {
+                    return Task::batch([
+                        text_input::focus(self.search_input_id.clone()),
+                        text_input::select_all(self.search_input_id.clone()),
+                    ]);
+                }
             }
             Message::SearchInputChanged(s) => {
                 self.search_input = s;
             }
-            Message::SearchSubmit => match self.viewer.search(&self.search_input) {
-                Ok(count) => {
-                    self.sync_page_input();
-                    self.status_msg = if count == 0 {
-                        format!("No matches for '{}'", self.search_input.trim())
+            Message::SearchSubmit => {
+                let trimmed = self.search_input.trim().to_owned();
+                let (existing_total, _) = self.viewer.search_status();
+                if !trimmed.is_empty()
+                    && trimmed == self.viewer.search_query()
+                    && existing_total > 0
+                {
+                    return if self.modifiers.shift() {
+                        self.update(Message::PrevMatch)
                     } else {
-                        format!("Match 1 / {count}")
+                        self.update(Message::NextMatch)
                     };
-                    if count > 0 {
-                        return self.request_render_current();
+                }
+                match self.viewer.search(&trimmed) {
+                    Ok(count) => {
+                        self.sync_page_input();
+                        self.status_msg = if count == 0 {
+                            format!("No matches for '{trimmed}'")
+                        } else {
+                            format!("Match 1 / {count}")
+                        };
+                        if count > 0 {
+                            return self.request_render_current();
+                        }
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Search error: {e}");
                     }
                 }
-                Err(e) => {
-                    self.status_msg = format!("Search error: {e}");
-                }
-            },
+            }
             Message::NextMatch => {
                 if self.viewer.next_match().is_some() {
                     let (total, active) = self.viewer.search_status();
@@ -490,12 +536,18 @@ impl GuiApp {
             Message::ViewportResized(size) => {
                 if size.width > 0.0 && size.height > 0.0 {
                     self.viewport_size = size;
+                    self.scroll_viewport = None;
                     if self.viewer.fit_mode() != FitMode::Custom && self.viewer.page_count() > 0 {
                         return self.request_render_current();
                     }
                 }
             }
             Message::PageScrolled(vp) => {
+                let rel_y = vp.relative_offset().y;
+                if (rel_y - self.last_scroll_y).abs() > 0.002 {
+                    self.last_scroll_y = rel_y;
+                    self.last_scroll_move = Some(Instant::now());
+                }
                 self.scroll_viewport = Some(vp);
             }
             Message::CursorMoved(pos) => {
@@ -526,26 +578,31 @@ impl GuiApp {
                         self.update(Message::ZoomOut)
                     };
                 }
-                let (overflows_y, at_top, at_bottom) = match self.scroll_viewport {
-                    Some(vp) => {
-                        let overflows = vp.content_bounds().height > vp.bounds().height + 2.0;
+                let (_vw, vh) = self.content_viewport();
+                let expected_h = self
+                    .current_handle
+                    .as_ref()
+                    .map_or(0.0, |(_, h, _)| (*h as f32 / 1.5) + 32.0);
+                let overflows_y = expected_h > vh + 4.0;
+                let (at_top, at_bottom) = match self.scroll_viewport {
+                    Some(vp) if (vp.content_bounds().height - expected_h).abs() < 24.0 => {
                         let rel_y = vp.relative_offset().y;
-                        (overflows, rel_y <= 0.01, rel_y >= 0.99)
+                        (rel_y <= 0.01, rel_y >= 0.99)
                     }
-                    None => {
-                        let (_vw, vh) = self.content_viewport();
-                        let display_h = self
-                            .current_handle
-                            .as_ref()
-                            .map_or(0.0, |(_, h, _)| (*h as f32 / 1.5) + 32.0);
-                        let overflows = display_h > vh + 2.0;
-                        (overflows, true, !overflows)
-                    }
+                    _ => (true, !overflows_y),
                 };
                 let want_next = dy < 0.0 && (!overflows_y || at_bottom);
                 let want_prev = dy > 0.0 && (!overflows_y || at_top);
                 if want_next || want_prev {
                     let now = Instant::now();
+                    // When zoomed in / taller than viewport, require a brief pause at the edge
+                    // before flipping pages so momentum scrolling doesn't overshoot.
+                    if overflows_y
+                        && let Some(moved) = self.last_scroll_move
+                        && now.duration_since(moved) < SCROLL_EDGE_SETTLE
+                    {
+                        return Task::none();
+                    }
                     if let Some(prev) = self.last_wheel_flip
                         && now.duration_since(prev) < WHEEL_PAGE_FLIP_DEBOUNCE
                     {
@@ -558,6 +615,7 @@ impl GuiApp {
                     if self.viewer.prev_page() {
                         self.sync_page_input();
                         self.scroll_viewport = None;
+                        self.last_scroll_y = 1.0;
                         return Task::batch([
                             self.request_render_current(),
                             scrollable::snap_to(self.page_scroll_id.clone(), RelativeOffset::END),
@@ -569,6 +627,7 @@ impl GuiApp {
                 key,
                 modified_key,
                 modifiers,
+                captured,
             } => {
                 if self.password_prompt.is_some() {
                     if matches!(key, Key::Named(Named::Escape)) {
@@ -604,9 +663,16 @@ impl GuiApp {
                         return self.update(Message::OpenDialog);
                     }
                     if is_char('f') {
-                        return self.update(Message::ToggleSearch);
+                        return self.update(Message::OpenSearch);
                     }
-                    if is_char('q') {
+                    if is_char('g') {
+                        return if modifiers.shift() {
+                            self.update(Message::PrevMatch)
+                        } else {
+                            self.update(Message::NextMatch)
+                        };
+                    }
+                    if is_char('q') || is_char('w') {
                         return self.update(Message::ExitApp);
                     }
                     if is_char('=') || is_char('+') {
@@ -618,7 +684,20 @@ impl GuiApp {
                     if is_char('0') {
                         return self.update(Message::SetFit(FitMode::FitWidth));
                     }
-                } else if !self.show_search {
+                    if is_char('9') {
+                        return self.update(Message::SetFit(FitMode::FitPage));
+                    }
+                    if is_char('b') {
+                        return self.update(Message::ToggleOutline);
+                    }
+                    if is_char('r') {
+                        return if modifiers.shift() {
+                            self.update(Message::RotateCcw)
+                        } else {
+                            self.update(Message::RotateCw)
+                        };
+                    }
+                } else if !captured {
                     match key {
                         Key::Named(Named::PageDown) | Key::Named(Named::ArrowRight) => {
                             return self.update(Message::NextPage);
@@ -659,7 +738,7 @@ impl GuiApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let events = event::listen_with(|evt, _status, _id| match evt {
+        let events = event::listen_with(|evt, status, _id| match evt {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
                 modified_key,
@@ -669,6 +748,7 @@ impl GuiApp {
                 key,
                 modified_key,
                 modifiers,
+                captured: status == event::Status::Captured,
             }),
             Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
                 Some(Message::ModifiersChanged(m))
@@ -770,6 +850,7 @@ impl GuiApp {
                 row![
                     text("Find:").size(12).color(FG_MUTED),
                     text_input("Search text...", &self.search_input)
+                        .id(self.search_input_id.clone())
                         .on_input(Message::SearchInputChanged)
                         .on_submit(Message::SearchSubmit)
                         .size(12)
@@ -1219,5 +1300,56 @@ mod tests {
         });
         assert!(app.password_prompt.is_none());
         assert_eq!(app.viewer.page_count(), 4);
+    }
+
+    #[test]
+    fn gui_ctrl_f_keeps_search_open_and_zoomed_wheel_does_not_skip_page() {
+        let (mut app, _) = GuiApp::new(GuiConfig { initial_file: None });
+        let _ = app.update(Message::DocumentLoaded {
+            req_id: app.load_gen,
+            path: PathBuf::from("test.pdf"),
+            attempted_password: false,
+            result: Ok(BackendHandle(Arc::new(MockBackend))),
+        });
+
+        // Ctrl+F opens search; a second Ctrl+F keeps it open (re-focuses/selects)
+        let ctrl_f = Message::KeyEvent {
+            key: Key::Character("f".into()),
+            modified_key: Key::Character("\x06".into()),
+            modifiers: Modifiers::CTRL,
+            captured: false,
+        };
+        let _ = app.update(ctrl_f.clone());
+        assert!(app.show_search);
+        let _ = app.update(ctrl_f);
+        assert!(app.show_search);
+
+        // First submit finds 4 matches (match 0); second submit on same query advances to match 1
+        let _ = app.update(Message::SearchInputChanged("hello".to_owned()));
+        let _ = app.update(Message::SearchSubmit);
+        assert_eq!(app.viewer.search_status(), (4, Some(0)));
+        let _ = app.update(Message::SearchSubmit);
+        assert_eq!(app.viewer.search_status(), (4, Some(1)));
+
+        // Deliver a tall zoomed-in page (3000px physical = 2000px logical > 736px viewport)
+        let _ = app.update(Message::GoToPage(0));
+        let valid_id = app.render_gen;
+        let _ = app.update(Message::PageRendered {
+            req_id: valid_id,
+            target_width: 2400,
+            rotation: Rotation::Deg0,
+            result: Ok(RenderedPage {
+                page_index: 0,
+                width: 2400,
+                height: 3000,
+                rgba: vec![255; 2400 * 3000 * 4],
+            }),
+        });
+        // Wheel down at top of a tall zoomed-in page must NOT flip to page 2
+        let _ = app.update(Message::WheelScrolled(ScrollDelta::Lines {
+            x: 0.0,
+            y: -3.0,
+        }));
+        assert_eq!(app.viewer.current_page(), 0);
     }
 }
