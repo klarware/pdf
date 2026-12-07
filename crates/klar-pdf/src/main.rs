@@ -29,6 +29,10 @@ struct Cli {
     /// PDF file to open in the viewer
     file: Option<PathBuf>,
 
+    /// Optional password for encrypted PDFs
+    #[arg(long, global = true, value_name = "PASSWORD")]
+    password: Option<String>,
+
     /// Disable diagnostic file logging
     #[arg(long, global = true)]
     no_log: bool,
@@ -44,20 +48,12 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Sub {
     /// Print PDF metadata, page count, and outline summary
-    Info {
-        file: PathBuf,
-        /// Optional password for encrypted PDFs
-        #[arg(long)]
-        password: Option<String>,
-    },
+    Info { file: PathBuf },
     /// Extract plain text from a PDF (all pages or a single 1-based page)
     Text {
         file: PathBuf,
         #[arg(long)]
         page: Option<usize>,
-        /// Optional password for encrypted PDFs
-        #[arg(long)]
-        password: Option<String>,
     },
 }
 
@@ -79,15 +75,12 @@ fn main() -> ExitCode {
     }
 
     match cli.command {
-        Some(Sub::Info { file, password }) => run_info(&file, password.as_deref()),
-        Some(Sub::Text {
-            file,
-            page,
-            password,
-        }) => run_text(&file, page, password.as_deref()),
+        Some(Sub::Info { file }) => run_info(&file, cli.password.as_deref()),
+        Some(Sub::Text { file, page }) => run_text(&file, page, cli.password.as_deref()),
         None => {
             let cfg = GuiConfig {
                 initial_file: cli.file,
+                initial_password: cli.password,
             };
             if let Err(e) = klar_pdf_gui::run(cfg) {
                 diag::error(&format!("gui exited with error: {e}"));

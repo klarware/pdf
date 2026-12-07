@@ -2,6 +2,7 @@ pub mod backend;
 pub mod backends;
 pub mod diag;
 pub mod error;
+pub mod password_store;
 pub mod viewer;
 
 pub use backend::{
@@ -10,4 +11,7 @@ pub use backend::{
 };
 pub use backends::PdfiumDocument;
 pub use error::CoreError;
+pub use password_store::{
+    KeyringPasswordStore, MemoryPasswordStore, PasswordStore, document_key_for_file,
+};
 pub use viewer::{FitMode, PdfViewer};

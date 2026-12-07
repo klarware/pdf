@@ -9,16 +9,16 @@ use iced::widget::canvas::{self, Canvas};
 use iced::widget::image as iced_image;
 use iced::widget::scrollable::{Direction, RelativeOffset, Scrollbar};
 use iced::widget::{
-    button, center, column, container, horizontal_rule, horizontal_space, opaque, row, scrollable,
-    stack, text, text_input, vertical_rule,
+    button, center, checkbox, column, container, horizontal_rule, horizontal_space, opaque, row,
+    scrollable, stack, text, text_input, vertical_rule,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Size, Subscription,
     Task, Theme, window,
 };
 use klar_pdf_core::{
-    CoreError, FitMode, NormalizedRect, PdfBackend, PdfViewer, PdfiumDocument, RenderedPage,
-    Rotation,
+    CoreError, FitMode, KeyringPasswordStore, NormalizedRect, PasswordStore, PdfBackend, PdfViewer,
+    PdfiumDocument, RenderedPage, Rotation, document_key_for_file,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-pdf-64.rgba");
@@ -39,6 +39,7 @@ const BG_BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.55);
 #[derive(Debug, Clone)]
 pub struct GuiConfig {
     pub initial_file: Option<PathBuf>,
+    pub initial_password: Option<String>,
 }
 
 #[derive(Clone)]
@@ -61,6 +62,7 @@ enum OpenFailure {
 struct PasswordPrompt {
     path: PathBuf,
     input: String,
+    remember: bool,
     error: Option<String>,
     submitting: bool,
 }
@@ -72,12 +74,16 @@ enum Message {
     DocumentLoaded {
         req_id: u64,
         path: PathBuf,
+        doc_key: Option<String>,
         attempted_password: bool,
+        has_saved_password: bool,
         result: Result<BackendHandle, OpenFailure>,
     },
     PasswordInputChanged(String),
+    PasswordRememberToggled(bool),
     PasswordSubmit,
     PasswordCancel,
+    ForgetSavedPassword,
     PageRendered {
         req_id: u64,
         target_width: u32,
@@ -120,6 +126,9 @@ const SCROLL_EDGE_SETTLE: Duration = Duration::from_millis(250);
 
 struct GuiApp {
     viewer: PdfViewer,
+    password_store: Arc<dyn PasswordStore>,
+    current_doc_key: Option<String>,
+    has_saved_password: bool,
     current_handle: Option<(u32, u32, iced_image::Handle)>,
     viewport_size: Size,
     page_scroll_id: scrollable::Id,
@@ -144,8 +153,18 @@ struct GuiApp {
 
 impl GuiApp {
     fn new(cfg: GuiConfig) -> (Self, Task<Message>) {
+        Self::new_with_store(cfg, Arc::new(KeyringPasswordStore::new()))
+    }
+
+    fn new_with_store(
+        cfg: GuiConfig,
+        password_store: Arc<dyn PasswordStore>,
+    ) -> (Self, Task<Message>) {
         let mut app = Self {
             viewer: PdfViewer::new(),
+            password_store,
+            current_doc_key: None,
+            has_saved_password: false,
             current_handle: None,
             viewport_size: Size::new(1120.0, 800.0),
             page_scroll_id: scrollable::Id::unique(),
@@ -168,7 +187,7 @@ impl GuiApp {
             status_msg: "Drop a PDF file or press Ctrl+O to open".to_owned(),
         };
         let task = if let Some(path) = cfg.initial_file {
-            app.spawn_open_path(path)
+            app.spawn_open_path_with_password(path, cfg.initial_password, false)
         } else {
             Task::none()
         };
@@ -186,32 +205,73 @@ impl GuiApp {
 
     fn spawn_open_path(&mut self, path: PathBuf) -> Task<Message> {
         self.password_prompt = None;
-        self.spawn_open_path_with_password(path, None)
+        self.spawn_open_path_with_password(path, None, false)
     }
 
     fn spawn_open_path_with_password(
         &mut self,
         path: PathBuf,
         password: Option<String>,
+        remember: bool,
     ) -> Task<Message> {
         self.load_gen = self.load_gen.wrapping_add(1);
         let req_id = self.load_gen;
         let attempted_password = password.is_some();
         self.status_msg = format!("Opening {}...", path.display());
         let p = path.clone();
+        let store = Arc::clone(&self.password_store);
         Task::perform(
             async move {
+                let doc_key = document_key_for_file(&p).ok();
+                let mut has_saved_password = false;
                 let res = match PdfiumDocument::open_file(&p, password.as_deref()) {
-                    Ok(doc) => Ok(BackendHandle(Arc::new(doc))),
+                    Ok(doc) => {
+                        if remember
+                            && let (Some(key), Some(pw)) = (doc_key.as_deref(), password.as_deref())
+                        {
+                            match store.set(key, pw) {
+                                Ok(()) => has_saved_password = true,
+                                Err(e) => klar_pdf_core::diag::error(&format!(
+                                    "failed to save password in keyring: {e}"
+                                )),
+                            }
+                        } else if let Some(key) = doc_key.as_deref()
+                            && store.get(key).is_some()
+                        {
+                            has_saved_password = true;
+                        }
+                        Ok(BackendHandle(Arc::new(doc)))
+                    }
+                    Err(CoreError::PasswordRequired) if password.is_none() => {
+                        if let Some(key) = doc_key.as_deref()
+                            && let Some(saved) = store.get(key)
+                        {
+                            match PdfiumDocument::open_file(&p, Some(&saved)) {
+                                Ok(doc) => {
+                                    has_saved_password = true;
+                                    Ok(BackendHandle(Arc::new(doc)))
+                                }
+                                Err(CoreError::PasswordRequired) => {
+                                    let _ = store.delete(key);
+                                    Err(OpenFailure::PasswordRequired)
+                                }
+                                Err(e) => Err(OpenFailure::Other(e.to_string())),
+                            }
+                        } else {
+                            Err(OpenFailure::PasswordRequired)
+                        }
+                    }
                     Err(CoreError::PasswordRequired) => Err(OpenFailure::PasswordRequired),
                     Err(e) => Err(OpenFailure::Other(e.to_string())),
                 };
-                (path, res)
+                (path, doc_key, has_saved_password, res)
             },
-            move |(path, result)| Message::DocumentLoaded {
+            move |(path, doc_key, has_saved_password, result)| Message::DocumentLoaded {
                 req_id,
                 path,
+                doc_key,
                 attempted_password,
+                has_saved_password,
                 result,
             },
         )
@@ -292,7 +352,9 @@ impl GuiApp {
             Message::DocumentLoaded {
                 req_id,
                 path,
+                doc_key,
                 attempted_password,
+                has_saved_password,
                 result,
             } => {
                 if req_id != self.load_gen {
@@ -306,6 +368,8 @@ impl GuiApp {
                             path.display()
                         ));
                         self.password_prompt = None;
+                        self.current_doc_key = doc_key;
+                        self.has_saved_password = has_saved_password;
                         self.viewer.load_backend(backend, Some(path));
                         self.current_handle = None;
                         self.scroll_viewport = None;
@@ -318,6 +382,7 @@ impl GuiApp {
                         ]);
                     }
                     Err(OpenFailure::PasswordRequired) => {
+                        let remember = self.password_prompt.as_ref().is_some_and(|p| p.remember);
                         let error = if attempted_password {
                             Some("Incorrect password. Please try again.".to_owned())
                         } else {
@@ -326,6 +391,7 @@ impl GuiApp {
                         self.password_prompt = Some(PasswordPrompt {
                             path,
                             input: String::new(),
+                            remember,
                             error,
                             submitting: false,
                         });
@@ -345,6 +411,11 @@ impl GuiApp {
                     prompt.error = None;
                 }
             }
+            Message::PasswordRememberToggled(checked) => {
+                if let Some(ref mut prompt) = self.password_prompt {
+                    prompt.remember = checked;
+                }
+            }
             Message::PasswordSubmit => {
                 if let Some(ref mut prompt) = self.password_prompt {
                     if prompt.submitting {
@@ -354,13 +425,27 @@ impl GuiApp {
                     prompt.error = None;
                     let path = prompt.path.clone();
                     let password = prompt.input.clone();
-                    return self.spawn_open_path_with_password(path, Some(password));
+                    let remember = prompt.remember;
+                    return self.spawn_open_path_with_password(path, Some(password), remember);
                 }
             }
             Message::PasswordCancel => {
                 self.password_prompt = None;
                 self.load_gen = self.load_gen.wrapping_add(1);
                 self.status_msg = "Password entry cancelled".to_owned();
+            }
+            Message::ForgetSavedPassword => {
+                if let Some(ref key) = self.current_doc_key {
+                    match self.password_store.delete(key) {
+                        Ok(()) => {
+                            self.has_saved_password = false;
+                            self.status_msg = "Saved password removed".to_owned();
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Keyring error: {e}");
+                        }
+                    }
+                }
             }
             Message::PageRendered {
                 req_id,
@@ -828,9 +913,13 @@ impl GuiApp {
                     },
                     Message::ToggleSearch,
                 ),
-                horizontal_space(),
-                text(&self.status_msg).size(11).color(FG_MUTED),
             ]
+            .push_maybe(
+                self.has_saved_password
+                    .then(|| toolbar_button("Forget PW", BG_CHROME, Message::ForgetSavedPassword)),
+            )
+            .push(horizontal_space())
+            .push(text(&self.status_msg).size(11).color(FG_MUTED))
             .spacing(6)
             .padding([5, 10])
             .align_y(Alignment::Center),
@@ -1070,6 +1159,10 @@ impl GuiApp {
                     .size(13)
                     .padding([6, 8])
                     .width(Length::Fill),
+                checkbox("Remember password in OS keychain", prompt.remember)
+                    .on_toggle(Message::PasswordRememberToggled)
+                    .size(14)
+                    .text_size(12),
             ]
             .spacing(10);
 
@@ -1215,7 +1308,7 @@ pub fn run(cfg: GuiConfig) -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use klar_pdf_core::{Bookmark, CoreError, DocumentMetadata, PageSize};
+    use klar_pdf_core::{Bookmark, CoreError, DocumentMetadata, MemoryPasswordStore, PageSize};
 
     struct MockBackend;
 
@@ -1259,11 +1352,19 @@ mod tests {
 
     #[test]
     fn gui_handles_navigation_rotation_search_and_stale_render_discard() {
-        let (mut app, _) = GuiApp::new(GuiConfig { initial_file: None });
+        let (mut app, _) = GuiApp::new_with_store(
+            GuiConfig {
+                initial_file: None,
+                initial_password: None,
+            },
+            Arc::new(MemoryPasswordStore::new()),
+        );
         let _ = app.update(Message::DocumentLoaded {
             req_id: 0,
             path: PathBuf::from("test.pdf"),
+            doc_key: None,
             attempted_password: false,
+            has_saved_password: false,
             result: Ok(BackendHandle(Arc::new(MockBackend))),
         });
         assert_eq!(app.viewer.page_count(), 4);
@@ -1315,57 +1416,88 @@ mod tests {
 
     #[test]
     fn gui_password_prompt_flow_and_cancel() {
-        let (mut app, _) = GuiApp::new(GuiConfig { initial_file: None });
+        let store = Arc::new(MemoryPasswordStore::new());
+        store.set("pdf-sha256:abc", "secret").unwrap();
+        let (mut app, _) = GuiApp::new_with_store(
+            GuiConfig {
+                initial_file: None,
+                initial_password: None,
+            },
+            Arc::clone(&store) as Arc<dyn PasswordStore>,
+        );
         let req_id = app.load_gen;
 
         // Initial PasswordRequired opens modal with no error banner
         let _ = app.update(Message::DocumentLoaded {
             req_id,
             path: PathBuf::from("secret.pdf"),
+            doc_key: Some("pdf-sha256:abc".to_owned()),
             attempted_password: false,
+            has_saved_password: false,
             result: Err(OpenFailure::PasswordRequired),
         });
         let prompt = app.password_prompt.as_ref().expect("prompt should be open");
         assert!(prompt.error.is_none());
+        assert!(!prompt.remember);
         let _ = app.view();
 
-        // Typing a password updates input; Escape cancels
+        // Typing a password and toggling Remember updates prompt state
         let _ = app.update(Message::PasswordInputChanged("wrong".to_owned()));
+        let _ = app.update(Message::PasswordRememberToggled(true));
         assert_eq!(
             app.password_prompt.as_ref().map(|p| p.input.as_str()),
             Some("wrong")
         );
+        assert!(app.password_prompt.as_ref().is_some_and(|p| p.remember));
 
-        // Failed password retry shows error banner and clears input
+        // Failed password retry shows error banner, clears input, preserves remember choice
         let _ = app.update(Message::DocumentLoaded {
             req_id: app.load_gen,
             path: PathBuf::from("secret.pdf"),
+            doc_key: Some("pdf-sha256:abc".to_owned()),
             attempted_password: true,
+            has_saved_password: false,
             result: Err(OpenFailure::PasswordRequired),
         });
         let prompt = app.password_prompt.as_ref().expect("prompt stays open");
         assert!(prompt.error.is_some());
         assert!(prompt.input.is_empty());
+        assert!(prompt.remember);
         let _ = app.view();
 
-        // Successful unlock dismisses modal
+        // Successful unlock dismisses modal and ForgetSavedPassword deletes from store
         let _ = app.update(Message::DocumentLoaded {
             req_id: app.load_gen,
             path: PathBuf::from("secret.pdf"),
+            doc_key: Some("pdf-sha256:abc".to_owned()),
             attempted_password: true,
+            has_saved_password: true,
             result: Ok(BackendHandle(Arc::new(MockBackend))),
         });
         assert!(app.password_prompt.is_none());
+        assert!(app.has_saved_password);
         assert_eq!(app.viewer.page_count(), 4);
+
+        let _ = app.update(Message::ForgetSavedPassword);
+        assert!(!app.has_saved_password);
+        assert_eq!(store.get("pdf-sha256:abc"), None);
     }
 
     #[test]
     fn gui_ctrl_f_keeps_search_open_and_zoomed_wheel_does_not_skip_page() {
-        let (mut app, _) = GuiApp::new(GuiConfig { initial_file: None });
+        let (mut app, _) = GuiApp::new_with_store(
+            GuiConfig {
+                initial_file: None,
+                initial_password: None,
+            },
+            Arc::new(MemoryPasswordStore::new()),
+        );
         let _ = app.update(Message::DocumentLoaded {
             req_id: app.load_gen,
             path: PathBuf::from("test.pdf"),
+            doc_key: None,
             attempted_password: false,
+            has_saved_password: false,
             result: Ok(BackendHandle(Arc::new(MockBackend))),
         });
 

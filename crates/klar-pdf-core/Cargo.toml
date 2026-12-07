@@ -7,7 +7,17 @@ description = "Backend-agnostic PDF viewer core, LRU page cache, text search, an
 
 [dependencies]
 thiserror.workspace = true
+sha2.workspace = true
 pdfium-render.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
 
 [dev-dependencies]
 tempfile.workspace = true

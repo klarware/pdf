@@ -15,6 +15,7 @@ license = "MIT"
 klar-pdf-core = { path = "crates/klar-pdf-core" }
 klar-pdf-gui = { path = "crates/klar-pdf-gui" }
 thiserror = "2"
+sha2 = "0.10"
 pdfium-render = { version = "0.8", features = ["thread_safe"] }
 iced = { version = "0.13", default-features = false, features = ["wgpu", "image", "canvas", "tokio"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
