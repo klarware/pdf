@@ -8,14 +8,16 @@ use iced::mouse::{self, ScrollDelta};
 use iced::widget::image as iced_image;
 use iced::widget::scrollable::{Direction, RelativeOffset, Scrollbar};
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, row, scrollable, text,
-    text_input, vertical_rule,
+    button, center, column, container, horizontal_rule, horizontal_space, opaque, row, scrollable,
+    stack, text, text_input, vertical_rule,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Task, Theme,
     window,
 };
-use klar_pdf_core::{FitMode, PdfBackend, PdfViewer, PdfiumDocument, RenderedPage, Rotation};
+use klar_pdf_core::{
+    CoreError, FitMode, PdfBackend, PdfViewer, PdfiumDocument, RenderedPage, Rotation,
+};
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-pdf-64.rgba");
 
@@ -28,6 +30,9 @@ const BG_SELECTED: Color = Color::from_rgb(0.180, 0.357, 0.600); // #2E5B99
 const BORDER_SUBTLE: Color = Color::from_rgb(0.220, 0.231, 0.255); // #383B41
 const FG_TEXT: Color = Color::from_rgb(0.902, 0.906, 0.918); // #E6E7EA
 const FG_MUTED: Color = Color::from_rgb(0.600, 0.620, 0.667); // #999EAA
+const FG_ERROR: Color = Color::from_rgb(0.941, 0.431, 0.431); // #F06E6E
+const BG_MODAL: Color = Color::from_rgb(0.169, 0.176, 0.192); // #2B2D31
+const BG_BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.55);
 
 #[derive(Debug, Clone)]
 pub struct GuiConfig {
@@ -46,14 +51,31 @@ impl std::fmt::Debug for BackendHandle {
 }
 
 #[derive(Debug, Clone)]
+enum OpenFailure {
+    PasswordRequired,
+    Other(String),
+}
+
+struct PasswordPrompt {
+    path: PathBuf,
+    input: String,
+    error: Option<String>,
+    submitting: bool,
+}
+
+#[derive(Debug, Clone)]
 enum Message {
     OpenDialog,
     OpenPath(PathBuf),
     DocumentLoaded {
         req_id: u64,
         path: PathBuf,
-        result: Result<BackendHandle, String>,
+        attempted_password: bool,
+        result: Result<BackendHandle, OpenFailure>,
     },
+    PasswordInputChanged(String),
+    PasswordSubmit,
+    PasswordCancel,
     PageRendered {
         req_id: u64,
         target_width: u32,
@@ -96,6 +118,8 @@ struct GuiApp {
     current_handle: Option<(u32, u32, iced_image::Handle)>,
     viewport_size: Size,
     page_scroll_id: scrollable::Id,
+    password_input_id: text_input::Id,
+    password_prompt: Option<PasswordPrompt>,
     scroll_viewport: Option<scrollable::Viewport>,
     cursor_pos: Point,
     modifiers: Modifiers,
@@ -117,6 +141,8 @@ impl GuiApp {
             current_handle: None,
             viewport_size: Size::new(1120.0, 800.0),
             page_scroll_id: scrollable::Id::unique(),
+            password_input_id: text_input::Id::unique(),
+            password_prompt: None,
             scroll_viewport: None,
             cursor_pos: Point::ORIGIN,
             modifiers: Modifiers::empty(),
@@ -148,21 +174,33 @@ impl GuiApp {
     }
 
     fn spawn_open_path(&mut self, path: PathBuf) -> Task<Message> {
+        self.password_prompt = None;
+        self.spawn_open_path_with_password(path, None)
+    }
+
+    fn spawn_open_path_with_password(
+        &mut self,
+        path: PathBuf,
+        password: Option<String>,
+    ) -> Task<Message> {
         self.load_gen = self.load_gen.wrapping_add(1);
         let req_id = self.load_gen;
+        let attempted_password = password.is_some();
         self.status_msg = format!("Opening {}...", path.display());
         let p = path.clone();
         Task::perform(
             async move {
-                let res = match PdfiumDocument::open_file(&p, None) {
+                let res = match PdfiumDocument::open_file(&p, password.as_deref()) {
                     Ok(doc) => Ok(BackendHandle(Arc::new(doc))),
-                    Err(e) => Err(e.to_string()),
+                    Err(CoreError::PasswordRequired) => Err(OpenFailure::PasswordRequired),
+                    Err(e) => Err(OpenFailure::Other(e.to_string())),
                 };
                 (path, res)
             },
             move |(path, result)| Message::DocumentLoaded {
                 req_id,
                 path,
+                attempted_password,
                 result,
             },
         )
@@ -243,6 +281,7 @@ impl GuiApp {
             Message::DocumentLoaded {
                 req_id,
                 path,
+                attempted_password,
                 result,
             } => {
                 if req_id != self.load_gen {
@@ -255,6 +294,7 @@ impl GuiApp {
                             "opened {} ({count} page(s))",
                             path.display()
                         ));
+                        self.password_prompt = None;
                         self.viewer.load_backend(backend, Some(path));
                         self.current_handle = None;
                         self.scroll_viewport = None;
@@ -266,11 +306,50 @@ impl GuiApp {
                             scrollable::snap_to(self.page_scroll_id.clone(), RelativeOffset::START),
                         ]);
                     }
-                    Err(e) => {
+                    Err(OpenFailure::PasswordRequired) => {
+                        let error = if attempted_password {
+                            Some("Incorrect password. Please try again.".to_owned())
+                        } else {
+                            None
+                        };
+                        self.password_prompt = Some(PasswordPrompt {
+                            path,
+                            input: String::new(),
+                            error,
+                            submitting: false,
+                        });
+                        self.status_msg = "Password required".to_owned();
+                        return text_input::focus(self.password_input_id.clone());
+                    }
+                    Err(OpenFailure::Other(e)) => {
+                        self.password_prompt = None;
                         klar_pdf_core::diag::error(&format!("open failed: {e}"));
                         self.status_msg = format!("Open error: {e}");
                     }
                 }
+            }
+            Message::PasswordInputChanged(s) => {
+                if let Some(ref mut prompt) = self.password_prompt {
+                    prompt.input = s;
+                    prompt.error = None;
+                }
+            }
+            Message::PasswordSubmit => {
+                if let Some(ref mut prompt) = self.password_prompt {
+                    if prompt.submitting {
+                        return Task::none();
+                    }
+                    prompt.submitting = true;
+                    prompt.error = None;
+                    let path = prompt.path.clone();
+                    let password = prompt.input.clone();
+                    return self.spawn_open_path_with_password(path, Some(password));
+                }
+            }
+            Message::PasswordCancel => {
+                self.password_prompt = None;
+                self.load_gen = self.load_gen.wrapping_add(1);
+                self.status_msg = "Password entry cancelled".to_owned();
             }
             Message::PageRendered {
                 req_id,
@@ -426,7 +505,7 @@ impl GuiApp {
                 self.modifiers = m;
             }
             Message::WheelScrolled(delta) => {
-                if self.viewer.page_count() == 0 {
+                if self.password_prompt.is_some() || self.viewer.page_count() == 0 {
                     return Task::none();
                 }
                 // Ignore wheel events over the outline sidebar so sidebar scrolling doesn't flip pages.
@@ -491,6 +570,12 @@ impl GuiApp {
                 modified_key,
                 modifiers,
             } => {
+                if self.password_prompt.is_some() {
+                    if matches!(key, Key::Named(Named::Escape)) {
+                        return self.update(Message::PasswordCancel);
+                    }
+                    return Task::none();
+                }
                 let cmd = modifiers.command();
                 let is_char = |target: char| -> bool {
                     let check = |k: &Key| -> bool {
@@ -862,14 +947,83 @@ impl GuiApp {
             .push(horizontal_rule(1))
             .push(status_bar);
 
-        container(root_col.width(Length::Fill).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_theme| container::Style {
-                background: Some(Background::Color(BG_CHROME)),
-                ..container::Style::default()
-            })
-            .into()
+        let base: Element<'_, Message> =
+            container(root_col.width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(BG_CHROME)),
+                    ..container::Style::default()
+                })
+                .into();
+
+        if let Some(ref prompt) = self.password_prompt {
+            let file_label = prompt
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| prompt.path.display().to_string());
+            let mut modal_col = column![
+                text("Password Required").size(16).color(FG_TEXT),
+                text(format!("Enter password to open {file_label}"))
+                    .size(12)
+                    .color(FG_MUTED),
+                text_input("Password...", &prompt.input)
+                    .id(self.password_input_id.clone())
+                    .secure(true)
+                    .on_input(Message::PasswordInputChanged)
+                    .on_submit(Message::PasswordSubmit)
+                    .size(13)
+                    .padding([6, 8])
+                    .width(Length::Fill),
+            ]
+            .spacing(10);
+
+            if let Some(ref err) = prompt.error {
+                modal_col = modal_col.push(text(err).size(12).color(FG_ERROR));
+            }
+
+            let submit_label = if prompt.submitting {
+                "Unlocking..."
+            } else {
+                "Unlock"
+            };
+            modal_col = modal_col.push(
+                row![
+                    horizontal_space(),
+                    toolbar_button("Cancel", BG_CHROME, Message::PasswordCancel),
+                    toolbar_button(submit_label, BG_SELECTED, Message::PasswordSubmit),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+
+            let card = container(modal_col)
+                .width(Length::Fixed(380.0))
+                .padding(18)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(BG_MODAL)),
+                    border: Border {
+                        color: BORDER_SUBTLE,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..container::Style::default()
+                });
+
+            let overlay = opaque(
+                container(center(card))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(|_theme| container::Style {
+                        background: Some(Background::Color(BG_BACKDROP)),
+                        ..container::Style::default()
+                    }),
+            );
+            stack![base, overlay].into()
+        } else {
+            base
+        }
     }
 }
 
@@ -971,6 +1125,7 @@ mod tests {
         let _ = app.update(Message::DocumentLoaded {
             req_id: 0,
             path: PathBuf::from("test.pdf"),
+            attempted_password: false,
             result: Ok(BackendHandle(Arc::new(MockBackend))),
         });
         assert_eq!(app.viewer.page_count(), 4);
@@ -1018,5 +1173,51 @@ mod tests {
         let _ = app.update(Message::SearchSubmit);
         assert_eq!(app.viewer.search_status(), (4, Some(0)));
         assert_eq!(app.viewer.current_page(), 0);
+    }
+
+    #[test]
+    fn gui_password_prompt_flow_and_cancel() {
+        let (mut app, _) = GuiApp::new(GuiConfig { initial_file: None });
+        let req_id = app.load_gen;
+
+        // Initial PasswordRequired opens modal with no error banner
+        let _ = app.update(Message::DocumentLoaded {
+            req_id,
+            path: PathBuf::from("secret.pdf"),
+            attempted_password: false,
+            result: Err(OpenFailure::PasswordRequired),
+        });
+        let prompt = app.password_prompt.as_ref().expect("prompt should be open");
+        assert!(prompt.error.is_none());
+        let _ = app.view();
+
+        // Typing a password updates input; Escape cancels
+        let _ = app.update(Message::PasswordInputChanged("wrong".to_owned()));
+        assert_eq!(
+            app.password_prompt.as_ref().map(|p| p.input.as_str()),
+            Some("wrong")
+        );
+
+        // Failed password retry shows error banner and clears input
+        let _ = app.update(Message::DocumentLoaded {
+            req_id: app.load_gen,
+            path: PathBuf::from("secret.pdf"),
+            attempted_password: true,
+            result: Err(OpenFailure::PasswordRequired),
+        });
+        let prompt = app.password_prompt.as_ref().expect("prompt stays open");
+        assert!(prompt.error.is_some());
+        assert!(prompt.input.is_empty());
+        let _ = app.view();
+
+        // Successful unlock dismisses modal
+        let _ = app.update(Message::DocumentLoaded {
+            req_id: app.load_gen,
+            path: PathBuf::from("secret.pdf"),
+            attempted_password: true,
+            result: Ok(BackendHandle(Arc::new(MockBackend))),
+        });
+        assert!(app.password_prompt.is_none());
+        assert_eq!(app.viewer.page_count(), 4);
     }
 }

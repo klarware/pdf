@@ -44,12 +44,20 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Sub {
     /// Print PDF metadata, page count, and outline summary
-    Info { file: PathBuf },
+    Info {
+        file: PathBuf,
+        /// Optional password for encrypted PDFs
+        #[arg(long)]
+        password: Option<String>,
+    },
     /// Extract plain text from a PDF (all pages or a single 1-based page)
     Text {
         file: PathBuf,
         #[arg(long)]
         page: Option<usize>,
+        /// Optional password for encrypted PDFs
+        #[arg(long)]
+        password: Option<String>,
     },
 }
 
@@ -71,8 +79,12 @@ fn main() -> ExitCode {
     }
 
     match cli.command {
-        Some(Sub::Info { file }) => run_info(&file),
-        Some(Sub::Text { file, page }) => run_text(&file, page),
+        Some(Sub::Info { file, password }) => run_info(&file, password.as_deref()),
+        Some(Sub::Text {
+            file,
+            page,
+            password,
+        }) => run_text(&file, page, password.as_deref()),
         None => {
             let cfg = GuiConfig {
                 initial_file: cli.file,
@@ -88,8 +100,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_info(file: &std::path::Path) -> ExitCode {
-    match PdfiumDocument::open_file(file, None) {
+fn run_info(file: &std::path::Path, password: Option<&str>) -> ExitCode {
+    match PdfiumDocument::open_file(file, password) {
         Ok(doc) => {
             let meta = doc.metadata();
             println!("File:      {}", file.display());
@@ -124,8 +136,8 @@ fn run_info(file: &std::path::Path) -> ExitCode {
     }
 }
 
-fn run_text(file: &std::path::Path, page: Option<usize>) -> ExitCode {
-    match PdfiumDocument::open_file(file, None) {
+fn run_text(file: &std::path::Path, page: Option<usize>, password: Option<&str>) -> ExitCode {
+    match PdfiumDocument::open_file(file, password) {
         Ok(doc) => {
             let pages: Vec<usize> = match page {
                 Some(p) if p >= 1 && p <= doc.page_count() => vec![p - 1],

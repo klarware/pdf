@@ -119,6 +119,17 @@ fn bind_pdfium_library() -> Result<Box<dyn PdfiumLibraryBindings>, String> {
     })
 }
 
+fn map_pdfium_err(err: PdfiumError) -> CoreError {
+    if matches!(
+        err,
+        PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError)
+    ) {
+        CoreError::PasswordRequired
+    } else {
+        CoreError::Pdf(err.to_string())
+    }
+}
+
 /// Thread-safe handle to an opened PDFium document.
 pub struct PdfiumDocument {
     bytes: Arc<Vec<u8>>,
@@ -143,7 +154,7 @@ impl PdfiumDocument {
         let (page_sizes, metadata, bookmarks) = run_on_pdfium_thread(move |pdfium| {
             let doc = pdfium
                 .load_pdf_from_byte_slice(&b_clone, pw_clone.as_deref())
-                .map_err(|e| CoreError::Pdf(e.to_string()))?;
+                .map_err(map_pdfium_err)?;
 
             let page_count = doc.pages().len() as usize;
             let mut page_sizes = Vec::with_capacity(page_count);
@@ -257,7 +268,7 @@ impl PdfBackend for PdfiumDocument {
         run_on_pdfium_thread(move |pdfium| {
             let doc = pdfium
                 .load_pdf_from_byte_slice(&bytes, password.as_deref())
-                .map_err(|e| CoreError::Pdf(e.to_string()))?;
+                .map_err(map_pdfium_err)?;
             let page = doc
                 .pages()
                 .get(page_index as u16)
@@ -299,7 +310,7 @@ impl PdfBackend for PdfiumDocument {
         run_on_pdfium_thread(move |pdfium| {
             let doc = pdfium
                 .load_pdf_from_byte_slice(&bytes, password.as_deref())
-                .map_err(|e| CoreError::Pdf(e.to_string()))?;
+                .map_err(map_pdfium_err)?;
             let page = doc
                 .pages()
                 .get(page_index as u16)

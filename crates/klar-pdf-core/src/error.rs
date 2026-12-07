@@ -8,6 +8,8 @@ pub enum CoreError {
     LibraryNotFound(String),
     #[error("PDF error: {0}")]
     Pdf(String),
+    #[error("Password required or incorrect")]
+    PasswordRequired,
     #[error("Invalid page index {index} (document has {page_count} pages)")]
     InvalidPage { index: usize, page_count: usize },
 }
