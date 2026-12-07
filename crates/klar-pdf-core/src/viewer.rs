@@ -5,7 +5,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::backend::{Bookmark, DocumentMetadata, PageSize, PdfBackend, RenderedPage, Rotation};
+use crate::backend::{
+    Bookmark, DocumentMetadata, NormalizedRect, PageSize, PdfBackend, RenderedPage, Rotation,
+    SearchHit,
+};
 use crate::error::CoreError;
 
 const MAX_CACHED_PAGES: usize = 12;
@@ -17,12 +20,6 @@ pub enum FitMode {
     FitWidth,
     FitPage,
     Custom,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchMatch {
-    pub page_index: usize,
-    pub snippet: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +38,7 @@ pub struct PdfViewer {
     custom_zoom: f32,
     cache: VecDeque<(CacheKey, RenderedPage)>,
     search_query: String,
-    search_matches: Vec<SearchMatch>,
+    search_matches: Vec<SearchHit>,
     active_match: Option<usize>,
 }
 
@@ -256,24 +253,33 @@ impl PdfViewer {
         let Some(ref backend) = self.backend else {
             return Ok(0);
         };
-        let needle = trimmed.to_lowercase();
-        let count = backend.page_count();
-        for i in 0..count {
-            let text = backend.extract_page_text(i)?;
-            let lower = text.to_lowercase();
-            if let Some(pos) = lower.find(&needle) {
-                let snippet = extract_snippet(&text, pos, needle.len());
-                self.search_matches.push(SearchMatch {
-                    page_index: i,
-                    snippet,
-                });
-            }
-        }
+        self.search_matches = backend.search_document(trimmed)?;
         if !self.search_matches.is_empty() {
             self.active_match = Some(0);
             self.current_page = self.search_matches[0].page_index;
         }
         Ok(self.search_matches.len())
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.active_match = None;
+    }
+
+    /// Highlight rectangles for the current page, already rotated to match the display orientation.
+    /// Each tuple is `(rect, is_active_match)`.
+    pub fn current_page_highlights(&self) -> Vec<(NormalizedRect, bool)> {
+        let mut out = Vec::new();
+        for (idx, hit) in self.search_matches.iter().enumerate() {
+            if hit.page_index == self.current_page {
+                let is_active = self.active_match == Some(idx);
+                for &rect in &hit.rects {
+                    out.push((rect.rotated(self.rotation), is_active));
+                }
+            }
+        }
+        out
     }
 
     pub fn next_match(&mut self) -> Option<usize> {
@@ -309,18 +315,6 @@ impl PdfViewer {
     pub fn search_query(&self) -> &str {
         &self.search_query
     }
-}
-
-fn extract_snippet(text: &str, byte_offset: usize, needle_len: usize) -> String {
-    let mut start = byte_offset.saturating_sub(24);
-    while start > 0 && !text.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut end = (byte_offset + needle_len + 24).min(text.len());
-    while end < text.len() && !text.is_char_boundary(end) {
-        end += 1;
-    }
-    text[start..end].replace(['\r', '\n'], " ")
 }
 
 #[cfg(test)]
@@ -430,5 +424,30 @@ mod tests {
         assert_eq!(viewer.current_page(), 0);
         assert_eq!(viewer.next_match(), Some(2));
         assert_eq!(viewer.prev_match(), Some(0));
+    }
+
+    #[test]
+    fn normalized_rect_rotates_accurately() {
+        let r = NormalizedRect {
+            x0: 0.1,
+            y0: 0.2,
+            x1: 0.3,
+            y1: 0.4,
+        };
+        let r90 = r.rotated(Rotation::Deg90);
+        assert!((r90.x0 - 0.6).abs() < 1e-5);
+        assert!((r90.y0 - 0.1).abs() < 1e-5);
+        assert!((r90.x1 - 0.8).abs() < 1e-5);
+        assert!((r90.y1 - 0.3).abs() < 1e-5);
+
+        let full = r
+            .rotated(Rotation::Deg90)
+            .rotated(Rotation::Deg90)
+            .rotated(Rotation::Deg90)
+            .rotated(Rotation::Deg90);
+        assert!((full.x0 - r.x0).abs() < 1e-5);
+        assert!((full.y0 - r.y0).abs() < 1e-5);
+        assert!((full.x1 - r.x1).abs() < 1e-5);
+        assert!((full.y1 - r.y1).abs() < 1e-5);
     }
 }

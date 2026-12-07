@@ -4,7 +4,10 @@ pub mod diag;
 pub mod error;
 pub mod viewer;
 
-pub use backend::{Bookmark, DocumentMetadata, PageSize, PdfBackend, RenderedPage, Rotation};
+pub use backend::{
+    Bookmark, DocumentMetadata, NormalizedRect, PageSize, PdfBackend, RenderedPage, Rotation,
+    SearchHit,
+};
 pub use backends::PdfiumDocument;
 pub use error::CoreError;
-pub use viewer::{FitMode, PdfViewer, SearchMatch};
+pub use viewer::{FitMode, PdfViewer};

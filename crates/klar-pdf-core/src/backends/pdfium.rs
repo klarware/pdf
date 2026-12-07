@@ -10,7 +10,10 @@ use std::thread;
 
 use pdfium_render::prelude::*;
 
-use crate::backend::{Bookmark, DocumentMetadata, PageSize, PdfBackend, RenderedPage, Rotation};
+use crate::backend::{
+    Bookmark, DocumentMetadata, NormalizedRect, PageSize, PdfBackend, RenderedPage, Rotation,
+    SearchHit,
+};
 use crate::error::CoreError;
 
 const MAX_RENDER_DIM: u32 = 8192;
@@ -320,6 +323,62 @@ impl PdfBackend for PdfiumDocument {
                 .map_err(|e| CoreError::Pdf(e.to_string()))?
                 .all();
             Ok(text)
+        })
+    }
+
+    fn search_document(&self, query: &str) -> Result<Vec<SearchHit>, CoreError> {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bytes = Arc::clone(&self.bytes);
+        let password = self.password.clone();
+        let page_count = self.page_sizes.len();
+        run_on_pdfium_thread(move |pdfium| {
+            let doc = pdfium
+                .load_pdf_from_byte_slice(&bytes, password.as_deref())
+                .map_err(map_pdfium_err)?;
+            let options = PdfSearchOptions::new();
+            let mut hits = Vec::new();
+            for page_index in 0..page_count {
+                let Ok(page) = doc.pages().get(page_index as u16) else {
+                    continue;
+                };
+                let bounds = page
+                    .boundaries()
+                    .crop()
+                    .or_else(|_| page.boundaries().media())
+                    .map(|b| b.bounds)
+                    .unwrap_or_else(|_| {
+                        PdfRect::new_from_values(0.0, 0.0, page.height().value, page.width().value)
+                    });
+                let origin_x = bounds.left().value;
+                let origin_y = bounds.bottom().value;
+                let page_w = (bounds.right().value - origin_x).max(1.0);
+                let page_h = (bounds.top().value - origin_y).max(1.0);
+
+                let Ok(text) = page.text() else {
+                    continue;
+                };
+                let Ok(search) = text.search(&trimmed, &options) else {
+                    continue;
+                };
+                for segments in search.iter(PdfSearchDirection::SearchForward) {
+                    let mut rects = Vec::new();
+                    for seg in segments.iter() {
+                        let b = seg.bounds();
+                        let x0 = ((b.left().value - origin_x) / page_w).clamp(0.0, 1.0);
+                        let x1 = ((b.right().value - origin_x) / page_w).clamp(0.0, 1.0);
+                        let y0 = (1.0 - (b.top().value - origin_y) / page_h).clamp(0.0, 1.0);
+                        let y1 = (1.0 - (b.bottom().value - origin_y) / page_h).clamp(0.0, 1.0);
+                        if x1 > x0 && y1 > y0 {
+                            rects.push(NormalizedRect { x0, y0, x1, y1 });
+                        }
+                    }
+                    hits.push(SearchHit { page_index, rects });
+                }
+            }
+            Ok(hits)
         })
     }
 }

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::mouse::{self, ScrollDelta};
+use iced::widget::canvas::{self, Canvas};
 use iced::widget::image as iced_image;
 use iced::widget::scrollable::{Direction, RelativeOffset, Scrollbar};
 use iced::widget::{
@@ -12,11 +13,12 @@ use iced::widget::{
     stack, text, text_input, vertical_rule,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Task, Theme,
-    window,
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Size, Subscription,
+    Task, Theme, window,
 };
 use klar_pdf_core::{
-    CoreError, FitMode, PdfBackend, PdfViewer, PdfiumDocument, RenderedPage, Rotation,
+    CoreError, FitMode, NormalizedRect, PdfBackend, PdfViewer, PdfiumDocument, RenderedPage,
+    Rotation,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-pdf-64.rgba");
@@ -483,6 +485,7 @@ impl GuiApp {
                         text_input::select_all(self.search_input_id.clone()),
                     ]);
                 }
+                self.viewer.clear_search();
             }
             Message::SearchInputChanged(s) => {
                 self.search_input = s;
@@ -723,6 +726,7 @@ impl GuiApp {
                 }
                 if matches!(key, Key::Named(Named::Escape)) && self.show_search {
                     self.show_search = false;
+                    self.viewer.clear_search();
                 }
                 if matches!(key, Key::Named(Named::F3)) {
                     return if modifiers.shift() {
@@ -883,8 +887,17 @@ impl GuiApp {
                 let img = iced_image::Image::new(handle.clone())
                     .width(Length::Fixed(display_w))
                     .height(Length::Fixed(display_h));
+                let highlights = self.viewer.current_page_highlights();
+                let page_visual: Element<'_, Message> = if highlights.is_empty() {
+                    img.into()
+                } else {
+                    let overlay = Canvas::new(HighlightOverlay { highlights })
+                        .width(Length::Fixed(display_w))
+                        .height(Length::Fixed(display_h));
+                    stack![img, overlay].into()
+                };
                 scrollable(
-                    container(img)
+                    container(page_visual)
                         .padding(16)
                         .width(Length::Fixed(content_w))
                         .align_x(Alignment::Center),
@@ -1105,6 +1118,50 @@ impl GuiApp {
         } else {
             base
         }
+    }
+}
+
+struct HighlightOverlay {
+    highlights: Vec<(NormalizedRect, bool)>,
+}
+
+impl canvas::Program<Message> for HighlightOverlay {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let pad = 2.0_f32;
+        for &(rect, is_active) in &self.highlights {
+            let x = (rect.x0 * w - pad).max(0.0);
+            let y = (rect.y0 * h - pad).max(0.0);
+            let rw = ((rect.x1 - rect.x0) * w + pad * 2.0).min(w - x).max(2.0);
+            let rh = ((rect.y1 - rect.y0) * h + pad * 2.0).min(h - y).max(2.0);
+            let fill = if is_active {
+                Color::from_rgba(1.0, 0.58, 0.0, 0.45)
+            } else {
+                Color::from_rgba(1.0, 0.92, 0.23, 0.35)
+            };
+            frame.fill_rectangle(Point::new(x, y), Size::new(rw, rh), fill);
+            if is_active {
+                let border = canvas::Path::rectangle(Point::new(x, y), Size::new(rw, rh));
+                frame.stroke(
+                    &border,
+                    canvas::Stroke::default()
+                        .with_color(Color::from_rgba(1.0, 0.52, 0.0, 0.95))
+                        .with_width(1.5),
+                );
+            }
+        }
+        vec![frame.into_geometry()]
     }
 }
 
