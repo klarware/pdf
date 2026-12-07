@@ -103,7 +103,18 @@ fn run_info(file: &std::path::Path) -> ExitCode {
             if let Ok(sz) = doc.page_size(0) {
                 println!("Page 1:    {:.0} x {:.0} pt", sz.width_pt, sz.height_pt);
             }
-            println!("Bookmarks: {}", doc.bookmarks().len());
+            let bookmarks = doc.bookmarks();
+            println!("Bookmarks: {}", bookmarks.len());
+            for bm in bookmarks.iter().take(20) {
+                let indent = "  ".repeat(bm.depth + 1);
+                match bm.page_index {
+                    Some(p) => println!("{indent}- {} (p. {})", bm.title, p + 1),
+                    None => println!("{indent}- {}", bm.title),
+                }
+            }
+            if bookmarks.len() > 20 {
+                println!("  ... ({} more)", bookmarks.len() - 20);
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

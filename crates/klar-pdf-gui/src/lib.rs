@@ -1,15 +1,19 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::mouse::{self, ScrollDelta};
 use iced::widget::image as iced_image;
+use iced::widget::scrollable::{Direction, RelativeOffset, Scrollbar};
 use iced::widget::{
     button, column, container, horizontal_rule, horizontal_space, row, scrollable, text,
     text_input, vertical_rule,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, Theme, window,
+    Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Task, Theme,
+    window,
 };
 use klar_pdf_core::{FitMode, PdfBackend, PdfViewer, PdfiumDocument, RenderedPage, Rotation};
 
@@ -73,6 +77,10 @@ enum Message {
     NextMatch,
     PrevMatch,
     ViewportResized(Size),
+    PageScrolled(scrollable::Viewport),
+    CursorMoved(Point),
+    ModifiersChanged(Modifiers),
+    WheelScrolled(ScrollDelta),
     KeyEvent {
         key: Key,
         modified_key: Key,
@@ -81,10 +89,17 @@ enum Message {
     ExitApp,
 }
 
+const WHEEL_PAGE_FLIP_DEBOUNCE: Duration = Duration::from_millis(140);
+
 struct GuiApp {
     viewer: PdfViewer,
     current_handle: Option<(u32, u32, iced_image::Handle)>,
     viewport_size: Size,
+    page_scroll_id: scrollable::Id,
+    scroll_viewport: Option<scrollable::Viewport>,
+    cursor_pos: Point,
+    modifiers: Modifiers,
+    last_wheel_flip: Option<Instant>,
     show_outline: bool,
     show_search: bool,
     page_input: String,
@@ -101,6 +116,11 @@ impl GuiApp {
             viewer: PdfViewer::new(),
             current_handle: None,
             viewport_size: Size::new(1120.0, 800.0),
+            page_scroll_id: scrollable::Id::unique(),
+            scroll_viewport: None,
+            cursor_pos: Point::ORIGIN,
+            modifiers: Modifiers::empty(),
+            last_wheel_flip: None,
             show_outline: false,
             show_search: false,
             page_input: String::new(),
@@ -231,17 +251,20 @@ impl GuiApp {
                 match result {
                     Ok(BackendHandle(backend)) => {
                         let count = backend.page_count();
-                        let has_bookmarks = !backend.bookmarks().is_empty();
                         klar_pdf_core::diag::info(&format!(
                             "opened {} ({count} page(s))",
                             path.display()
                         ));
                         self.viewer.load_backend(backend, Some(path));
                         self.current_handle = None;
-                        self.show_outline = has_bookmarks;
+                        self.scroll_viewport = None;
+                        self.show_outline = false;
                         self.sync_page_input();
                         self.status_msg = format!("{count} page(s)");
-                        return self.request_render_current();
+                        return Task::batch([
+                            self.request_render_current(),
+                            scrollable::snap_to(self.page_scroll_id.clone(), RelativeOffset::START),
+                        ]);
                     }
                     Err(e) => {
                         klar_pdf_core::diag::error(&format!("open failed: {e}"));
@@ -278,13 +301,21 @@ impl GuiApp {
             Message::PrevPage => {
                 if self.viewer.prev_page() {
                     self.sync_page_input();
-                    return self.request_render_current();
+                    self.scroll_viewport = None;
+                    return Task::batch([
+                        self.request_render_current(),
+                        scrollable::snap_to(self.page_scroll_id.clone(), RelativeOffset::START),
+                    ]);
                 }
             }
             Message::NextPage => {
                 if self.viewer.next_page() {
                     self.sync_page_input();
-                    return self.request_render_current();
+                    self.scroll_viewport = None;
+                    return Task::batch([
+                        self.request_render_current(),
+                        scrollable::snap_to(self.page_scroll_id.clone(), RelativeOffset::START),
+                    ]);
                 }
             }
             Message::PageInputChanged(s) => {
@@ -304,7 +335,11 @@ impl GuiApp {
             Message::GoToPage(idx) => {
                 if self.viewer.go_to_page(idx) {
                     self.sync_page_input();
-                    return self.request_render_current();
+                    self.scroll_viewport = None;
+                    return Task::batch([
+                        self.request_render_current(),
+                        scrollable::snap_to(self.page_scroll_id.clone(), RelativeOffset::START),
+                    ]);
                 }
             }
             Message::ZoomIn => {
@@ -378,6 +413,76 @@ impl GuiApp {
                     self.viewport_size = size;
                     if self.viewer.fit_mode() != FitMode::Custom && self.viewer.page_count() > 0 {
                         return self.request_render_current();
+                    }
+                }
+            }
+            Message::PageScrolled(vp) => {
+                self.scroll_viewport = Some(vp);
+            }
+            Message::CursorMoved(pos) => {
+                self.cursor_pos = pos;
+            }
+            Message::ModifiersChanged(m) => {
+                self.modifiers = m;
+            }
+            Message::WheelScrolled(delta) => {
+                if self.viewer.page_count() == 0 {
+                    return Task::none();
+                }
+                // Ignore wheel events over the outline sidebar so sidebar scrolling doesn't flip pages.
+                if self.show_outline && self.cursor_pos.x < 242.0 {
+                    return Task::none();
+                }
+                let dy = match delta {
+                    ScrollDelta::Lines { y, .. } => y,
+                    ScrollDelta::Pixels { y, .. } => y / 30.0,
+                };
+                if dy.abs() < 0.05 {
+                    return Task::none();
+                }
+                if self.modifiers.command() {
+                    return if dy > 0.0 {
+                        self.update(Message::ZoomIn)
+                    } else {
+                        self.update(Message::ZoomOut)
+                    };
+                }
+                let (overflows_y, at_top, at_bottom) = match self.scroll_viewport {
+                    Some(vp) => {
+                        let overflows = vp.content_bounds().height > vp.bounds().height + 2.0;
+                        let rel_y = vp.relative_offset().y;
+                        (overflows, rel_y <= 0.01, rel_y >= 0.99)
+                    }
+                    None => {
+                        let (_vw, vh) = self.content_viewport();
+                        let display_h = self
+                            .current_handle
+                            .as_ref()
+                            .map_or(0.0, |(_, h, _)| (*h as f32 / 1.5) + 32.0);
+                        let overflows = display_h > vh + 2.0;
+                        (overflows, true, !overflows)
+                    }
+                };
+                let want_next = dy < 0.0 && (!overflows_y || at_bottom);
+                let want_prev = dy > 0.0 && (!overflows_y || at_top);
+                if want_next || want_prev {
+                    let now = Instant::now();
+                    if let Some(prev) = self.last_wheel_flip
+                        && now.duration_since(prev) < WHEEL_PAGE_FLIP_DEBOUNCE
+                    {
+                        return Task::none();
+                    }
+                    self.last_wheel_flip = Some(now);
+                    if want_next {
+                        return self.update(Message::NextPage);
+                    }
+                    if self.viewer.prev_page() {
+                        self.sync_page_input();
+                        self.scroll_viewport = None;
+                        return Task::batch([
+                            self.request_render_current(),
+                            scrollable::snap_to(self.page_scroll_id.clone(), RelativeOffset::END),
+                        ]);
                     }
                 }
             }
@@ -480,6 +585,15 @@ impl GuiApp {
                 modified_key,
                 modifiers,
             }),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                Some(Message::ModifiersChanged(m))
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                Some(Message::CursorMoved(position))
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                Some(Message::WheelScrolled(delta))
+            }
             Event::Window(window::Event::Resized(size)) => Some(Message::ViewportResized(size)),
             Event::Window(window::Event::FileDropped(path)) => Some(Message::OpenPath(path)),
             _ => None,
@@ -496,7 +610,7 @@ impl GuiApp {
         let toolbar = container(
             row![
                 toolbar_button("Open", BG_SELECTED, Message::OpenDialog),
-                toolbar_button("◀", BG_CHROME, Message::PrevPage),
+                toolbar_button("←", BG_CHROME, Message::PrevPage),
                 text_input("0", &self.page_input)
                     .on_input(Message::PageInputChanged)
                     .on_submit(Message::PageInputSubmit)
@@ -504,7 +618,7 @@ impl GuiApp {
                     .padding([3, 6])
                     .width(Length::Fixed(48.0)),
                 text(format!("/ {page_count}")).size(12).color(FG_MUTED),
-                toolbar_button("▶", BG_CHROME, Message::NextPage),
+                toolbar_button("→", BG_CHROME, Message::NextPage),
                 toolbar_button("-", BG_CHROME, Message::ZoomOut),
                 text(format!("{zoom_pct}%")).size(12).color(FG_TEXT),
                 toolbar_button("+", BG_CHROME, Message::ZoomIn),
@@ -526,7 +640,7 @@ impl GuiApp {
                     },
                     Message::SetFit(FitMode::FitPage),
                 ),
-                toolbar_button("↻", BG_CHROME, Message::RotateCw),
+                toolbar_button("Rotate", BG_CHROME, Message::RotateCw),
                 toolbar_button(
                     "Outline",
                     if self.show_outline {
@@ -581,7 +695,7 @@ impl GuiApp {
                     toolbar_button("Next", BG_CHROME, Message::NextMatch),
                     text(match_label).size(12).color(FG_MUTED),
                     horizontal_space(),
-                    toolbar_button("×", BG_CHROME, Message::ToggleSearch),
+                    toolbar_button("x", BG_CHROME, Message::ToggleSearch),
                 ]
                 .spacing(6)
                 .padding([4, 10])
@@ -599,15 +713,22 @@ impl GuiApp {
             if let Some((w, h, ref handle)) = self.current_handle {
                 let display_w = (w as f32 / 1.5).max(100.0);
                 let display_h = (h as f32 / 1.5).max(100.0);
+                let content_w = (display_w + 32.0).max(vw);
                 let img = iced_image::Image::new(handle.clone())
                     .width(Length::Fixed(display_w))
                     .height(Length::Fixed(display_h));
                 scrollable(
                     container(img)
                         .padding(16)
-                        .width(Length::Fill)
+                        .width(Length::Fixed(content_w))
                         .align_x(Alignment::Center),
                 )
+                .id(self.page_scroll_id.clone())
+                .direction(Direction::Both {
+                    vertical: Scrollbar::default(),
+                    horizontal: Scrollbar::default(),
+                })
+                .on_scroll(Message::PageScrolled)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -853,9 +974,13 @@ mod tests {
             result: Ok(BackendHandle(Arc::new(MockBackend))),
         });
         assert_eq!(app.viewer.page_count(), 4);
-        assert!(app.show_outline);
+        assert!(!app.show_outline);
 
-        let _ = app.update(Message::NextPage);
+        // Mouse wheel down on a page that fits vertically advances to page 2
+        let _ = app.update(Message::WheelScrolled(ScrollDelta::Lines {
+            x: 0.0,
+            y: -3.0,
+        }));
         assert_eq!(app.viewer.current_page(), 1);
         let _ = app.update(Message::RotateCw);
         assert_eq!(app.viewer.rotation(), Rotation::Deg90);
@@ -869,6 +994,24 @@ mod tests {
             result: Err("stale".to_owned()),
         });
         assert!(!app.status_msg.contains("stale"));
+
+        // Deliver a valid rendered page and exercise view() with scrollable Direction::Both
+        let valid_id = app.render_gen;
+        let _ = app.update(Message::PageRendered {
+            req_id: valid_id,
+            target_width: 128,
+            rotation: Rotation::Deg90,
+            result: Ok(RenderedPage {
+                page_index: 1,
+                width: 128,
+                height: 128,
+                rgba: vec![255; 128 * 128 * 4],
+            }),
+        });
+        let _ = app.view();
+        app.show_outline = true;
+        app.show_search = true;
+        let _ = app.view();
 
         // Search finds all 4 pages
         let _ = app.update(Message::SearchInputChanged("hello".to_owned()));
