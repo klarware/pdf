@@ -25,6 +25,13 @@ pub trait PasswordStore: Send + Sync {
     fn delete(&self, key: &str) -> Result<(), String>;
 }
 
+/// Compute a stable, collision-free credential key from in-memory PDF bytes.
+pub fn document_key_for_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format_digest(&hasher.finalize())
+}
+
 /// Compute a stable, collision-free credential key from a PDF file's SHA-256 hash.
 pub fn document_key_for_file(path: &Path) -> Result<String, CoreError> {
     let mut file = File::open(path)?;
@@ -37,14 +44,17 @@ pub fn document_key_for_file(path: &Path) -> Result<String, CoreError> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
+    Ok(format_digest(&hasher.finalize()))
+}
+
+fn format_digest(digest: &[u8]) -> String {
     let mut hex = String::with_capacity(digest.len() * 2 + 11);
     hex.push_str("pdf-sha256:");
     for b in digest {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    Ok(hex)
+    hex
 }
 
 /// OS-native keyring store powered by the `keyring` crate.

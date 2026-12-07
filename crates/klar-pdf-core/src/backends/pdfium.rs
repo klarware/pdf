@@ -1,11 +1,13 @@
 //! Google PDFium backend via `pdfium-render` (dynamically loads `pdfium.dll` / `libpdfium.so`).
 //!
-//! PDFium itself is single-threaded; all PDFium calls are serialized onto a single
-//! dedicated background thread via a channel, keeping `PdfiumDocument` 100% `Send + Sync`
-//! with zero `unsafe` code and zero per-call library re-binding.
+//! PDFium itself is single-threaded; all PDFium calls and live `PdfDocument` handles live on a
+//! single dedicated background thread via a channel, keeping `PdfiumDocument` 100% `Send + Sync`
+//! without re-parsing/re-decrypting the PDF on every render or retaining plaintext passwords.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use pdfium_render::prelude::*;
@@ -17,52 +19,98 @@ use crate::backend::{
 use crate::error::CoreError;
 
 const MAX_RENDER_DIM: u32 = 8192;
+const MAX_BOOKMARKS: usize = 10_000;
 
-type PdfiumJob = Box<dyn FnOnce(&Pdfium) + Send>;
+struct WorkerState {
+    pdfium: &'static Pdfium,
+    docs: HashMap<u64, PdfDocument<'static>>,
+}
+
+type PdfiumJob = Box<dyn FnOnce(&mut WorkerState) + Send>;
+
+static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
+static WORKER_TX: Mutex<Option<mpsc::Sender<PdfiumJob>>> = Mutex::new(None);
+
+#[cfg(target_os = "windows")]
+fn harden_windows_dll_search_order() {
+    use std::sync::OnceLock;
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+        unsafe extern "system" {
+            fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+        }
+        // SAFETY: Standard Win32 kernel32 call restricting unqualified DLL search paths
+        // to prevent CWD DLL hijacking when falling back to system library lookup.
+        unsafe {
+            let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        }
+    });
+}
+
+fn ensure_worker() -> Result<mpsc::Sender<PdfiumJob>, CoreError> {
+    let mut guard = WORKER_TX
+        .lock()
+        .map_err(|_| CoreError::Pdf("PDFium worker mutex poisoned".to_owned()))?;
+    if let Some(ref tx) = *guard {
+        return Ok(tx.clone());
+    }
+
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let (job_tx, job_rx) = mpsc::channel::<PdfiumJob>();
+    thread::Builder::new()
+        .name("klar-pdf-pdfium".to_owned())
+        .spawn(move || {
+            #[cfg(target_os = "windows")]
+            harden_windows_dll_search_order();
+
+            let pdfium: &'static Pdfium = match bind_pdfium_library() {
+                Ok(bindings) => {
+                    let _ = init_tx.send(Ok(()));
+                    Box::leak(Box::new(Pdfium::new(bindings)))
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
+            let mut state = WorkerState {
+                pdfium,
+                docs: HashMap::new(),
+            };
+            while let Ok(job) = job_rx.recv() {
+                job(&mut state);
+            }
+        })
+        .map_err(|e| CoreError::LibraryNotFound(format!("failed to spawn PDFium thread: {e}")))?;
+
+    init_rx
+        .recv()
+        .map_err(|_| CoreError::LibraryNotFound("PDFium worker exited during init".to_owned()))?
+        .map_err(CoreError::LibraryNotFound)?;
+
+    *guard = Some(job_tx.clone());
+    Ok(job_tx)
+}
 
 fn run_on_pdfium_thread<T, F>(f: F) -> Result<T, CoreError>
 where
     T: Send + 'static,
-    F: FnOnce(&Pdfium) -> Result<T, CoreError> + Send + 'static,
+    F: FnOnce(&mut WorkerState) -> Result<T, CoreError> + Send + 'static,
 {
-    static TX: OnceLock<Result<mpsc::Sender<PdfiumJob>, String>> = OnceLock::new();
-    let sender = TX.get_or_init(|| {
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let (job_tx, job_rx) = mpsc::channel::<PdfiumJob>();
-        thread::Builder::new()
-            .name("klar-pdf-pdfium".to_owned())
-            .spawn(move || {
-                let pdfium = match bind_pdfium_library() {
-                    Ok(bindings) => {
-                        let _ = init_tx.send(Ok(()));
-                        Pdfium::new(bindings)
-                    }
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
-                while let Ok(job) = job_rx.recv() {
-                    job(&pdfium);
-                }
-            })
-            .map_err(|e| format!("failed to spawn PDFium thread: {e}"))?;
-        init_rx
-            .recv()
-            .map_err(|_| "PDFium worker exited during init".to_owned())??;
-        Ok(job_tx)
-    });
-
-    let tx = match sender {
-        Ok(tx) => tx,
-        Err(msg) => return Err(CoreError::LibraryNotFound(msg.clone())),
-    };
-
+    let tx = ensure_worker()?;
     let (res_tx, res_rx) = mpsc::sync_channel::<Result<T, CoreError>>(1);
-    tx.send(Box::new(move |pdfium| {
-        let _ = res_tx.send(f(pdfium));
-    }))
-    .map_err(|_| CoreError::Pdf("PDFium worker thread terminated".to_owned()))?;
+    if tx
+        .send(Box::new(move |state| {
+            let _ = res_tx.send(f(state));
+        }))
+        .is_err()
+    {
+        if let Ok(mut guard) = WORKER_TX.lock() {
+            *guard = None;
+        }
+        return Err(CoreError::Pdf("PDFium worker thread terminated".to_owned()));
+    }
     res_rx
         .recv()
         .map_err(|_| CoreError::Pdf("PDFium worker dropped response".to_owned()))?
@@ -85,7 +133,8 @@ fn candidate_library_dirs() -> Vec<PathBuf> {
             dirs.push(p);
         }
     }
-    // Dev convenience: check target/pdfium cache relative to CWD
+    // Dev convenience only: check target/pdfium cache relative to CWD in debug builds.
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         #[cfg(target_os = "windows")]
         dirs.push(
@@ -111,7 +160,12 @@ fn bind_pdfium_library() -> Result<Box<dyn PdfiumLibraryBindings>, String> {
         if path.is_file()
             && let Ok(bindings) = Pdfium::bind_to_library(&path)
         {
-            crate::diag::info(&format!("loaded PDFium library from {}", path.display()));
+            crate::diag::info(&format!(
+                "loaded PDFium library from {}",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "pdfium".to_owned())
+            ));
             return Ok(bindings);
         }
     }
@@ -133,13 +187,25 @@ fn map_pdfium_err(err: PdfiumError) -> CoreError {
     }
 }
 
-/// Thread-safe handle to an opened PDFium document.
+/// Thread-safe handle to a live PDFium document stored on the dedicated PDFium thread.
 pub struct PdfiumDocument {
-    bytes: Arc<Vec<u8>>,
-    password: Option<String>,
+    doc_id: u64,
     page_sizes: Vec<PageSize>,
     metadata: DocumentMetadata,
     bookmarks: Vec<Bookmark>,
+}
+
+impl Drop for PdfiumDocument {
+    fn drop(&mut self) {
+        let doc_id = self.doc_id;
+        if let Ok(guard) = WORKER_TX.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.send(Box::new(move |state| {
+                state.docs.remove(&doc_id);
+            }));
+        }
+    }
 }
 
 impl PdfiumDocument {
@@ -149,14 +215,13 @@ impl PdfiumDocument {
     }
 
     pub fn from_bytes(bytes: Vec<u8>, password: Option<&str>) -> Result<Self, CoreError> {
-        let shared_bytes = Arc::new(bytes);
+        let doc_id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
         let pw = password.map(str::to_owned);
 
-        let b_clone = Arc::clone(&shared_bytes);
-        let pw_clone = pw.clone();
-        let (page_sizes, metadata, bookmarks) = run_on_pdfium_thread(move |pdfium| {
-            let doc = pdfium
-                .load_pdf_from_byte_slice(&b_clone, pw_clone.as_deref())
+        let (page_sizes, metadata, bookmarks) = run_on_pdfium_thread(move |state| {
+            let doc = state
+                .pdfium
+                .load_pdf_from_byte_vec(bytes, pw.as_deref())
                 .map_err(map_pdfium_err)?;
 
             let page_count = doc.pages().len() as usize;
@@ -188,12 +253,12 @@ impl PdfiumDocument {
 
             let mut bookmarks = Vec::new();
             collect_bookmarks(doc.bookmarks().root(), 0, &mut bookmarks);
+            state.docs.insert(doc_id, doc);
             Ok((page_sizes, metadata, bookmarks))
         })?;
 
         Ok(Self {
-            bytes: shared_bytes,
-            password: pw,
+            doc_id,
             page_sizes,
             metadata,
             bookmarks,
@@ -204,6 +269,9 @@ impl PdfiumDocument {
 fn collect_bookmarks(first: Option<PdfBookmark<'_>>, depth: usize, out: &mut Vec<Bookmark>) {
     let mut current = first;
     while let Some(bm) = current {
+        if out.len() >= MAX_BOOKMARKS {
+            return;
+        }
         if let Some(title) = bm.title().filter(|t| !t.trim().is_empty()) {
             let page_index = bm
                 .destination()
@@ -215,7 +283,7 @@ fn collect_bookmarks(first: Option<PdfBookmark<'_>>, depth: usize, out: &mut Vec
                 depth,
             });
         }
-        if depth < 8 {
+        if depth < 8 && out.len() < MAX_BOOKMARKS {
             collect_bookmarks(bm.first_child(), depth + 1, out);
         }
         current = bm.next_sibling();
@@ -228,6 +296,36 @@ fn to_pdfium_rotation(rotation: Rotation) -> PdfPageRenderRotation {
         Rotation::Deg90 => PdfPageRenderRotation::Degrees90,
         Rotation::Deg180 => PdfPageRenderRotation::Degrees180,
         Rotation::Deg270 => PdfPageRenderRotation::Degrees270,
+    }
+}
+
+fn from_pdfium_rotation(rotation: PdfPageRenderRotation) -> Rotation {
+    match rotation {
+        PdfPageRenderRotation::None => Rotation::Deg0,
+        PdfPageRenderRotation::Degrees90 => Rotation::Deg90,
+        PdfPageRenderRotation::Degrees180 => Rotation::Deg180,
+        PdfPageRenderRotation::Degrees270 => Rotation::Deg270,
+    }
+}
+
+fn effective_page_bounds(page: &PdfPage<'_>) -> PdfRect {
+    let media = page.boundaries().media().map(|b| b.bounds).ok();
+    let crop = page.boundaries().crop().map(|b| b.bounds).ok();
+    match (media, crop) {
+        (Some(m), Some(c)) => {
+            let left = m.left().value.max(c.left().value);
+            let bottom = m.bottom().value.max(c.bottom().value);
+            let right = m.right().value.min(c.right().value);
+            let top = m.top().value.min(c.top().value);
+            if right > left && top > bottom {
+                PdfRect::new_from_values(bottom, left, top, right)
+            } else {
+                m
+            }
+        }
+        (None, Some(c)) => c,
+        (Some(m), None) => m,
+        (None, None) => PdfRect::new_from_values(0.0, 0.0, page.height().value, page.width().value),
     }
 }
 
@@ -266,12 +364,12 @@ impl PdfBackend for PdfiumDocument {
                 page_count: self.page_sizes.len(),
             });
         }
-        let bytes = Arc::clone(&self.bytes);
-        let password = self.password.clone();
-        run_on_pdfium_thread(move |pdfium| {
-            let doc = pdfium
-                .load_pdf_from_byte_slice(&bytes, password.as_deref())
-                .map_err(map_pdfium_err)?;
+        let doc_id = self.doc_id;
+        run_on_pdfium_thread(move |state| {
+            let doc = state
+                .docs
+                .get(&doc_id)
+                .ok_or_else(|| CoreError::Pdf("document handle closed".to_owned()))?;
             let page = doc
                 .pages()
                 .get(page_index as u16)
@@ -291,7 +389,7 @@ impl PdfBackend for PdfiumDocument {
                 .map_err(|e| CoreError::Pdf(e.to_string()))?;
             let w = bitmap.width() as u32;
             let h = bitmap.height() as u32;
-            let rgba = bitmap.as_rgba_bytes().to_vec();
+            let rgba: Arc<[u8]> = bitmap.as_rgba_bytes().to_vec().into();
             Ok(RenderedPage {
                 page_index,
                 width: w,
@@ -308,12 +406,12 @@ impl PdfBackend for PdfiumDocument {
                 page_count: self.page_sizes.len(),
             });
         }
-        let bytes = Arc::clone(&self.bytes);
-        let password = self.password.clone();
-        run_on_pdfium_thread(move |pdfium| {
-            let doc = pdfium
-                .load_pdf_from_byte_slice(&bytes, password.as_deref())
-                .map_err(map_pdfium_err)?;
+        let doc_id = self.doc_id;
+        run_on_pdfium_thread(move |state| {
+            let doc = state
+                .docs
+                .get(&doc_id)
+                .ok_or_else(|| CoreError::Pdf("document handle closed".to_owned()))?;
             let page = doc
                 .pages()
                 .get(page_index as u16)
@@ -331,31 +429,28 @@ impl PdfBackend for PdfiumDocument {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let bytes = Arc::clone(&self.bytes);
-        let password = self.password.clone();
+        let doc_id = self.doc_id;
         let page_count = self.page_sizes.len();
-        run_on_pdfium_thread(move |pdfium| {
-            let doc = pdfium
-                .load_pdf_from_byte_slice(&bytes, password.as_deref())
-                .map_err(map_pdfium_err)?;
+        run_on_pdfium_thread(move |state| {
+            let doc = state
+                .docs
+                .get(&doc_id)
+                .ok_or_else(|| CoreError::Pdf("document handle closed".to_owned()))?;
             let options = PdfSearchOptions::new();
             let mut hits = Vec::new();
             for page_index in 0..page_count {
                 let Ok(page) = doc.pages().get(page_index as u16) else {
                     continue;
                 };
-                let bounds = page
-                    .boundaries()
-                    .crop()
-                    .or_else(|_| page.boundaries().media())
-                    .map(|b| b.bounds)
-                    .unwrap_or_else(|_| {
-                        PdfRect::new_from_values(0.0, 0.0, page.height().value, page.width().value)
-                    });
+                let bounds = effective_page_bounds(&page);
                 let origin_x = bounds.left().value;
                 let origin_y = bounds.bottom().value;
                 let page_w = (bounds.right().value - origin_x).max(1.0);
                 let page_h = (bounds.top().value - origin_y).max(1.0);
+                let intrinsic_rot = page
+                    .rotation()
+                    .map(from_pdfium_rotation)
+                    .unwrap_or(Rotation::Deg0);
 
                 let Ok(text) = page.text() else {
                     continue;
@@ -372,7 +467,8 @@ impl PdfBackend for PdfiumDocument {
                         let y0 = (1.0 - (b.top().value - origin_y) / page_h).clamp(0.0, 1.0);
                         let y1 = (1.0 - (b.bottom().value - origin_y) / page_h).clamp(0.0, 1.0);
                         if x1 > x0 && y1 > y0 {
-                            rects.push(NormalizedRect { x0, y0, x1, y1 });
+                            let r = NormalizedRect { x0, y0, x1, y1 }.rotated(intrinsic_rot);
+                            rects.push(r);
                         }
                     }
                     hits.push(SearchHit {

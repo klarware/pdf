@@ -65,6 +65,14 @@ fn write_entry(level: &str, msg: &str, non_blocking: bool) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    if !non_blocking
+        && let Ok(meta) = fs::metadata(&*path)
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        let backup = path.with_extension("log.1");
+        let _ = fs::remove_file(&backup);
+        let _ = fs::rename(&*path, &backup);
+    }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&*path) {
         let _ = writeln!(file, "[{ts}] [{level}] {msg}");
         let _ = file.flush();

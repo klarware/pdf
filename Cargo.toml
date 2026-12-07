@@ -19,6 +19,7 @@ sha2 = "0.10"
 pdfium-render = { version = "0.8", features = ["thread_safe"] }
 iced = { version = "0.13", default-features = false, features = ["wgpu", "image", "canvas", "tokio"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
 tempfile = "3"
 

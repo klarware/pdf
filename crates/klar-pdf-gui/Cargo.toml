@@ -9,3 +9,4 @@ description = "Cross-platform wgpu iced GUI frontend for Klar PDF"
 klar-pdf-core.workspace = true
 iced.workspace = true
 rfd.workspace = true
+tokio.workspace = true

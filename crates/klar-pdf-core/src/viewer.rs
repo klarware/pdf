@@ -12,6 +12,7 @@ use crate::backend::{
 use crate::error::CoreError;
 
 const MAX_CACHED_PAGES: usize = 12;
+const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 4.0;
 
@@ -37,6 +38,7 @@ pub struct PdfViewer {
     fit_mode: FitMode,
     custom_zoom: f32,
     cache: VecDeque<(CacheKey, RenderedPage)>,
+    cache_bytes: usize,
     search_query: String,
     search_matches: Vec<SearchHit>,
     active_match: Option<usize>,
@@ -58,6 +60,7 @@ impl PdfViewer {
             fit_mode: FitMode::FitWidth,
             custom_zoom: 1.0,
             cache: VecDeque::with_capacity(MAX_CACHED_PAGES),
+            cache_bytes: 0,
             search_query: String::new(),
             search_matches: Vec::new(),
             active_match: None,
@@ -72,6 +75,7 @@ impl PdfViewer {
         self.fit_mode = FitMode::FitWidth;
         self.custom_zoom = 1.0;
         self.cache.clear();
+        self.cache_bytes = 0;
         self.search_query.clear();
         self.search_matches.clear();
         self.active_match = None;
@@ -146,7 +150,7 @@ impl PdfViewer {
             return 800;
         };
         let zoom = self.effective_zoom(viewport_w, viewport_h);
-        let base_w = size.width_pt * (96.0 / 72.0);
+        let base_w = (size.width_pt * (96.0 / 72.0)).max(1.0);
         ((base_w * zoom * scale_factor.max(1.0)).round() as u32).clamp(128, 8192)
     }
 
@@ -201,13 +205,18 @@ impl PdfViewer {
         self.custom_zoom = (current * factor).clamp(MIN_ZOOM, MAX_ZOOM);
     }
 
-    pub fn cached_page(&self, target_width: u32) -> Option<&RenderedPage> {
+    /// Look up the current page in the LRU cache, promoting a hit to MRU.
+    pub fn cached_page(&mut self, target_width: u32) -> Option<&RenderedPage> {
         let key = CacheKey {
             page_index: self.current_page,
             target_width,
             rotation: self.rotation,
         };
-        self.cache.iter().find(|(k, _)| *k == key).map(|(_, p)| p)
+        let pos = self.cache.iter().position(|(k, _)| *k == key)?;
+        if let Some(entry) = self.cache.remove(pos) {
+            self.cache.push_back(entry);
+        }
+        self.cache.back().map(|(_, p)| p)
     }
 
     pub fn insert_cached_page(
@@ -221,11 +230,26 @@ impl PdfViewer {
             target_width,
             rotation,
         };
-        self.cache.retain(|(k, _)| *k != key);
-        if self.cache.len() >= MAX_CACHED_PAGES {
-            self.cache.pop_front();
+        if let Some(pos) = self.cache.iter().position(|(k, _)| *k == key)
+            && let Some((_, old)) = self.cache.remove(pos)
+        {
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.byte_len());
         }
+        let incoming_bytes = page.byte_len();
+        while !self.cache.is_empty()
+            && (self.cache.len() >= MAX_CACHED_PAGES
+                || self.cache_bytes.saturating_add(incoming_bytes) > MAX_CACHE_BYTES)
+        {
+            if let Some((_, evicted)) = self.cache.pop_front() {
+                self.cache_bytes = self.cache_bytes.saturating_sub(evicted.byte_len());
+            }
+        }
+        self.cache_bytes = self.cache_bytes.saturating_add(incoming_bytes);
         self.cache.push_back((key, page));
+    }
+
+    pub fn cache_bytes(&self) -> usize {
+        self.cache_bytes
     }
 
     /// Synchronous render (uses cache, intended for CLI & unit tests).
@@ -259,6 +283,18 @@ impl PdfViewer {
             self.current_page = self.search_matches[0].page_index;
         }
         Ok(self.search_matches.len())
+    }
+
+    /// Apply asynchronously computed search hits without blocking the UI thread.
+    pub fn apply_search_results(&mut self, query: String, hits: Vec<SearchHit>) -> usize {
+        self.search_query = query;
+        self.search_matches = hits;
+        self.active_match = None;
+        if !self.search_matches.is_empty() {
+            self.active_match = Some(0);
+            self.current_page = self.search_matches[0].page_index;
+        }
+        self.search_matches.len()
     }
 
     pub fn clear_search(&mut self) {
@@ -372,7 +408,7 @@ mod tests {
                 page_index,
                 width: target_width,
                 height: target_width,
-                rgba: vec![255; (target_width * target_width * 4) as usize],
+                rgba: vec![255; (target_width * target_width * 4) as usize].into(),
             })
         }
 
@@ -449,5 +485,51 @@ mod tests {
         assert!((full.y0 - r.y0).abs() < 1e-5);
         assert!((full.x1 - r.x1).abs() < 1e-5);
         assert!((full.y1 - r.y1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cache_evicts_lru_and_respects_byte_budget() {
+        let mock = Arc::new(MockPdfBackend {
+            pages: (0..20).map(|i| format!("page {i}")).collect(),
+            render_calls: AtomicUsize::new(0),
+        });
+        let mut viewer = PdfViewer::new();
+        viewer.load_backend(Arc::clone(&mock) as Arc<dyn PdfBackend>, None);
+
+        // Fill cache with 12 pages (0..12)
+        for p in 0..MAX_CACHED_PAGES {
+            viewer.go_to_page(p);
+            let _ = viewer.render_current_sync(64).unwrap();
+        }
+        // Touch page 0 so it becomes MRU (page 1 is now LRU)
+        viewer.go_to_page(0);
+        let _ = viewer.render_current_sync(64).unwrap();
+        let calls_before = mock.render_calls.load(Ordering::Relaxed);
+        assert_eq!(calls_before, MAX_CACHED_PAGES);
+
+        // Insert page 12 -> must evict page 1 (LRU), keeping page 0 cached
+        viewer.go_to_page(12);
+        let _ = viewer.render_current_sync(64).unwrap();
+        viewer.go_to_page(0);
+        let _ = viewer.render_current_sync(64).unwrap();
+        assert_eq!(
+            mock.render_calls.load(Ordering::Relaxed),
+            MAX_CACHED_PAGES + 1
+        );
+
+        // Byte budget: inserting huge pages evicts older entries so cache_bytes stays bounded
+        let huge = RenderedPage {
+            page_index: 13,
+            width: 4096,
+            height: 4096,
+            rgba: vec![0u8; 64 * 1024 * 1024].into(), // 64 MiB
+        };
+        viewer.insert_cached_page(4096, Rotation::Deg0, huge.clone());
+        let huge2 = RenderedPage {
+            page_index: 14,
+            ..huge
+        };
+        viewer.insert_cached_page(4096, Rotation::Deg0, huge2);
+        assert!(viewer.cache_bytes() <= MAX_CACHE_BYTES);
     }
 }

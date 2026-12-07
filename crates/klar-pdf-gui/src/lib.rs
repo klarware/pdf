@@ -18,7 +18,7 @@ use iced::{
 };
 use klar_pdf_core::{
     CoreError, FitMode, KeyringPasswordStore, NormalizedRect, PasswordStore, PdfBackend, PdfViewer,
-    PdfiumDocument, RenderedPage, Rotation, document_key_for_file,
+    PdfiumDocument, RenderedPage, Rotation, SearchHit, document_key_for_bytes,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-pdf-64.rgba");
@@ -70,6 +70,7 @@ struct PasswordPrompt {
 #[derive(Debug, Clone)]
 enum Message {
     OpenDialog,
+    OpenDialogResult(Option<PathBuf>),
     OpenPath(PathBuf),
     DocumentLoaded {
         req_id: u64,
@@ -105,9 +106,16 @@ enum Message {
     ToggleSearch,
     SearchInputChanged(String),
     SearchSubmit,
+    SearchCompleted {
+        req_id: u64,
+        query: String,
+        result: Result<Vec<SearchHit>, String>,
+    },
     NextMatch,
     PrevMatch,
     ViewportResized(Size),
+    ScaleFactorChanged(f32),
+    WindowUnfocused,
     PageScrolled(scrollable::Viewport),
     CursorMoved(Point),
     ModifiersChanged(Modifiers),
@@ -131,6 +139,7 @@ struct GuiApp {
     has_saved_password: bool,
     current_handle: Option<(u32, u32, iced_image::Handle)>,
     viewport_size: Size,
+    scale_factor: f32,
     page_scroll_id: scrollable::Id,
     password_input_id: text_input::Id,
     search_input_id: text_input::Id,
@@ -147,6 +156,7 @@ struct GuiApp {
     search_input: String,
     load_gen: u64,
     render_gen: u64,
+    search_gen: u64,
     rendering: bool,
     status_msg: String,
 }
@@ -167,6 +177,7 @@ impl GuiApp {
             has_saved_password: false,
             current_handle: None,
             viewport_size: Size::new(1120.0, 800.0),
+            scale_factor: 1.5,
             page_scroll_id: scrollable::Id::unique(),
             password_input_id: text_input::Id::unique(),
             search_input_id: text_input::Id::unique(),
@@ -183,15 +194,19 @@ impl GuiApp {
             search_input: String::new(),
             load_gen: 0,
             render_gen: 0,
+            search_gen: 0,
             rendering: false,
             status_msg: "Drop a PDF file or press Ctrl+O to open".to_owned(),
         };
-        let task = if let Some(path) = cfg.initial_file {
+        let scale_task = window::get_oldest()
+            .and_then(window::get_scale_factor)
+            .map(Message::ScaleFactorChanged);
+        let open_task = if let Some(path) = cfg.initial_file {
             app.spawn_open_path_with_password(path, cfg.initial_password, false)
         } else {
             Task::none()
         };
-        (app, task)
+        (app, Task::batch([scale_task, open_task]))
     }
 
     fn content_viewport(&self) -> (f32, f32) {
@@ -201,6 +216,22 @@ impl GuiApp {
             (self.viewport_size.width - sidebar_w).max(200.0),
             (self.viewport_size.height - chrome_h).max(200.0),
         )
+    }
+
+    fn current_display_size(&self, rendered_w: u32, rendered_h: u32) -> (f32, f32) {
+        let (vw, vh) = self.content_viewport();
+        if let Some(sz) = self.viewer.current_page_size() {
+            let zoom = self.viewer.effective_zoom(vw, vh);
+            let w = (sz.width_pt * (96.0 / 72.0) * zoom).max(16.0);
+            let h = (sz.height_pt * (96.0 / 72.0) * zoom).max(16.0);
+            (w, h)
+        } else {
+            let sf = self.scale_factor.max(1.0);
+            (
+                (rendered_w as f32 / sf).max(16.0),
+                (rendered_h as f32 / sf).max(16.0),
+            )
+        }
     }
 
     fn spawn_open_path(&mut self, path: PathBuf) -> Task<Message> {
@@ -222,49 +253,69 @@ impl GuiApp {
         let store = Arc::clone(&self.password_store);
         Task::perform(
             async move {
-                let doc_key = document_key_for_file(&p).ok();
-                let mut has_saved_password = false;
-                let res = match PdfiumDocument::open_file(&p, password.as_deref()) {
-                    Ok(doc) => {
-                        if remember
-                            && let (Some(key), Some(pw)) = (doc_key.as_deref(), password.as_deref())
-                        {
-                            match store.set(key, pw) {
-                                Ok(()) => has_saved_password = true,
-                                Err(e) => klar_pdf_core::diag::error(&format!(
-                                    "failed to save password in keyring: {e}"
-                                )),
-                            }
-                        } else if let Some(key) = doc_key.as_deref()
-                            && store.get(key).is_some()
-                        {
-                            has_saved_password = true;
+                let join = tokio::task::spawn_blocking(move || {
+                    let bytes = match std::fs::read(&p) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return (
+                                p,
+                                None,
+                                false,
+                                Err(OpenFailure::Other(format!("I/O error: {e}"))),
+                            );
                         }
-                        Ok(BackendHandle(Arc::new(doc)))
-                    }
-                    Err(CoreError::PasswordRequired) if password.is_none() => {
-                        if let Some(key) = doc_key.as_deref()
-                            && let Some(saved) = store.get(key)
-                        {
-                            match PdfiumDocument::open_file(&p, Some(&saved)) {
-                                Ok(doc) => {
-                                    has_saved_password = true;
-                                    Ok(BackendHandle(Arc::new(doc)))
+                    };
+                    let doc_key = Some(document_key_for_bytes(&bytes));
+                    let mut has_saved_password = false;
+                    let res = match PdfiumDocument::from_bytes(bytes.clone(), password.as_deref()) {
+                        Ok(doc) => {
+                            if remember
+                                && let (Some(key), Some(pw)) =
+                                    (doc_key.as_deref(), password.as_deref())
+                            {
+                                match store.set(key, pw) {
+                                    Ok(()) => has_saved_password = true,
+                                    Err(e) => klar_pdf_core::diag::error(&format!(
+                                        "failed to save password in keyring: {e}"
+                                    )),
                                 }
-                                Err(CoreError::PasswordRequired) => {
-                                    let _ = store.delete(key);
-                                    Err(OpenFailure::PasswordRequired)
-                                }
-                                Err(e) => Err(OpenFailure::Other(e.to_string())),
                             }
-                        } else {
-                            Err(OpenFailure::PasswordRequired)
+                            Ok(BackendHandle(Arc::new(doc)))
                         }
-                    }
-                    Err(CoreError::PasswordRequired) => Err(OpenFailure::PasswordRequired),
-                    Err(e) => Err(OpenFailure::Other(e.to_string())),
-                };
-                (path, doc_key, has_saved_password, res)
+                        Err(CoreError::PasswordRequired) if password.is_none() => {
+                            if let Some(key) = doc_key.as_deref()
+                                && let Some(saved) = store.get(key)
+                            {
+                                match PdfiumDocument::from_bytes(bytes, Some(&saved)) {
+                                    Ok(doc) => {
+                                        has_saved_password = true;
+                                        Ok(BackendHandle(Arc::new(doc)))
+                                    }
+                                    Err(CoreError::PasswordRequired) => {
+                                        let _ = store.delete(key);
+                                        Err(OpenFailure::PasswordRequired)
+                                    }
+                                    Err(e) => Err(OpenFailure::Other(e.to_string())),
+                                }
+                            } else {
+                                Err(OpenFailure::PasswordRequired)
+                            }
+                        }
+                        Err(CoreError::PasswordRequired) => Err(OpenFailure::PasswordRequired),
+                        Err(e) => Err(OpenFailure::Other(e.to_string())),
+                    };
+                    (p, doc_key, has_saved_password, res)
+                })
+                .await;
+                match join {
+                    Ok(tuple) => tuple,
+                    Err(e) => (
+                        path,
+                        None,
+                        false,
+                        Err(OpenFailure::Other(format!("open task failed: {e}"))),
+                    ),
+                }
             },
             move |(path, doc_key, has_saved_password, result)| Message::DocumentLoaded {
                 req_id,
@@ -282,12 +333,12 @@ impl GuiApp {
             return Task::none();
         };
         let (vw, vh) = self.content_viewport();
-        let target_width = self.viewer.target_render_width(vw, vh, 1.5);
+        let target_width = self.viewer.target_render_width(vw, vh, self.scale_factor);
         let rotation = self.viewer.rotation();
         let page_index = self.viewer.current_page();
 
         if let Some(hit) = self.viewer.cached_page(target_width) {
-            let handle = iced_image::Handle::from_rgba(hit.width, hit.height, hit.rgba.clone());
+            let handle = iced_image::Handle::from_rgba(hit.width, hit.height, hit.rgba.to_vec());
             self.current_handle = Some((hit.width, hit.height, handle));
             self.rendering = false;
             return Task::none();
@@ -298,9 +349,16 @@ impl GuiApp {
         self.rendering = true;
         Task::perform(
             async move {
-                backend
-                    .render_page(page_index, target_width, rotation)
-                    .map_err(|e| e.to_string())
+                match tokio::task::spawn_blocking(move || {
+                    backend
+                        .render_page(page_index, target_width, rotation)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(e) => Err(format!("render task failed: {e}")),
+                }
             },
             move |result| Message::PageRendered {
                 req_id,
@@ -316,6 +374,22 @@ impl GuiApp {
             self.page_input = (self.viewer.current_page() + 1).to_string();
         } else {
             self.page_input.clear();
+        }
+    }
+
+    fn active_match_scroll_offset(&self) -> RelativeOffset {
+        if let Some((rect, _)) = self
+            .viewer
+            .current_page_highlights()
+            .into_iter()
+            .find(|(_, is_active)| *is_active)
+        {
+            RelativeOffset {
+                x: 0.0,
+                y: (rect.y0 - 0.15).clamp(0.0, 1.0),
+            }
+        } else {
+            RelativeOffset::START
         }
     }
 
@@ -336,15 +410,19 @@ impl GuiApp {
             Message::OpenDialog => {
                 return Task::perform(
                     async move {
-                        rfd::FileDialog::new()
+                        rfd::AsyncFileDialog::new()
                             .add_filter("PDF Documents", &["pdf"])
                             .pick_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
                     },
-                    |picked| match picked {
-                        Some(p) => Message::OpenPath(p),
-                        None => Message::ViewportResized(Size::ZERO),
-                    },
+                    Message::OpenDialogResult,
                 );
+            }
+            Message::OpenDialogResult(picked) => {
+                if let Some(path) = picked {
+                    return self.spawn_open_path(path);
+                }
             }
             Message::OpenPath(path) => {
                 return self.spawn_open_path(path);
@@ -363,13 +441,15 @@ impl GuiApp {
                 match result {
                     Ok(BackendHandle(backend)) => {
                         let count = backend.page_count();
-                        klar_pdf_core::diag::info(&format!(
-                            "opened {} ({count} page(s))",
-                            path.display()
-                        ));
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "<unnamed>".to_owned());
+                        klar_pdf_core::diag::info(&format!("opened {name} ({count} page(s))"));
                         self.password_prompt = None;
                         self.current_doc_key = doc_key;
                         self.has_saved_password = has_saved_password;
+                        self.search_gen = self.search_gen.wrapping_add(1);
                         self.viewer.load_backend(backend, Some(path));
                         self.current_handle = None;
                         self.scroll_viewport = None;
@@ -466,7 +546,7 @@ impl GuiApp {
                         let handle = iced_image::Handle::from_rgba(
                             page.width,
                             page.height,
-                            page.rgba.clone(),
+                            page.rgba.to_vec(),
                         );
                         self.current_handle = Some((page.width, page.height, handle));
                         self.viewer.insert_cached_page(target_width, rotation, page);
@@ -503,13 +583,16 @@ impl GuiApp {
             Message::PageInputSubmit => {
                 if let Ok(one_based) = self.page_input.trim().parse::<usize>()
                     && one_based >= 1
+                    && self.viewer.go_to_page(one_based - 1)
                 {
-                    if self.viewer.go_to_page(one_based - 1) {
-                        self.sync_page_input();
-                        return self.request_render_current();
-                    }
                     self.sync_page_input();
+                    self.scroll_viewport = None;
+                    return Task::batch([
+                        self.request_render_current(),
+                        scrollable::snap_to(self.page_scroll_id.clone(), RelativeOffset::START),
+                    ]);
                 }
+                self.sync_page_input();
             }
             Message::GoToPage(idx) => {
                 if self.viewer.go_to_page(idx) {
@@ -577,27 +660,72 @@ impl GuiApp {
             }
             Message::SearchSubmit => {
                 let trimmed = self.search_input.trim().to_owned();
+                if trimmed.is_empty() {
+                    self.search_gen = self.search_gen.wrapping_add(1);
+                    self.viewer.clear_search();
+                    self.status_msg.clear();
+                    return Task::none();
+                }
                 let (existing_total, _) = self.viewer.search_status();
-                if !trimmed.is_empty()
-                    && trimmed == self.viewer.search_query()
-                    && existing_total > 0
-                {
+                if trimmed == self.viewer.search_query() && existing_total > 0 {
                     return if self.modifiers.shift() {
                         self.update(Message::PrevMatch)
                     } else {
                         self.update(Message::NextMatch)
                     };
                 }
-                match self.viewer.search(&trimmed) {
-                    Ok(count) => {
+                let Some(backend) = self.viewer.backend() else {
+                    return Task::none();
+                };
+                self.search_gen = self.search_gen.wrapping_add(1);
+                let req_id = self.search_gen;
+                self.status_msg = format!("Searching for '{trimmed}'...");
+                let q = trimmed.clone();
+                return Task::perform(
+                    async move {
+                        let res = match tokio::task::spawn_blocking(move || {
+                            backend.search_document(&q).map_err(|e| e.to_string())
+                        })
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => Err(format!("search task failed: {e}")),
+                        };
+                        (trimmed, res)
+                    },
+                    move |(query, result)| Message::SearchCompleted {
+                        req_id,
+                        query,
+                        result,
+                    },
+                );
+            }
+            Message::SearchCompleted {
+                req_id,
+                query,
+                result,
+            } => {
+                if req_id != self.search_gen {
+                    return Task::none();
+                }
+                match result {
+                    Ok(hits) => {
+                        let count = self.viewer.apply_search_results(query.clone(), hits);
                         self.sync_page_input();
                         self.status_msg = if count == 0 {
-                            format!("No matches for '{trimmed}'")
+                            format!("No matches for '{query}'")
                         } else {
                             format!("Match 1 / {count}")
                         };
                         if count > 0 {
-                            return self.request_render_current();
+                            self.scroll_viewport = None;
+                            return Task::batch([
+                                self.request_render_current(),
+                                scrollable::snap_to(
+                                    self.page_scroll_id.clone(),
+                                    self.active_match_scroll_offset(),
+                                ),
+                            ]);
                         }
                     }
                     Err(e) => {
@@ -610,7 +738,14 @@ impl GuiApp {
                     let (total, active) = self.viewer.search_status();
                     self.status_msg = format!("Match {} / {total}", active.map_or(0, |i| i + 1));
                     self.sync_page_input();
-                    return self.request_render_current();
+                    self.scroll_viewport = None;
+                    return Task::batch([
+                        self.request_render_current(),
+                        scrollable::snap_to(
+                            self.page_scroll_id.clone(),
+                            self.active_match_scroll_offset(),
+                        ),
+                    ]);
                 }
             }
             Message::PrevMatch => {
@@ -618,17 +753,39 @@ impl GuiApp {
                     let (total, active) = self.viewer.search_status();
                     self.status_msg = format!("Match {} / {total}", active.map_or(0, |i| i + 1));
                     self.sync_page_input();
-                    return self.request_render_current();
+                    self.scroll_viewport = None;
+                    return Task::batch([
+                        self.request_render_current(),
+                        scrollable::snap_to(
+                            self.page_scroll_id.clone(),
+                            self.active_match_scroll_offset(),
+                        ),
+                    ]);
                 }
             }
             Message::ViewportResized(size) => {
                 if size.width > 0.0 && size.height > 0.0 {
                     self.viewport_size = size;
                     self.scroll_viewport = None;
+                    let scale_task = window::get_oldest()
+                        .and_then(window::get_scale_factor)
+                        .map(Message::ScaleFactorChanged);
                     if self.viewer.fit_mode() != FitMode::Custom && self.viewer.page_count() > 0 {
+                        return Task::batch([scale_task, self.request_render_current()]);
+                    }
+                    return scale_task;
+                }
+            }
+            Message::ScaleFactorChanged(sf) => {
+                if sf.is_finite() && sf > 0.0 && (sf - self.scale_factor).abs() > 0.01 {
+                    self.scale_factor = sf;
+                    if self.viewer.page_count() > 0 {
                         return self.request_render_current();
                     }
                 }
+            }
+            Message::WindowUnfocused => {
+                self.modifiers = Modifiers::empty();
             }
             Message::PageScrolled(vp) => {
                 let rel_y = vp.relative_offset().y;
@@ -666,18 +823,21 @@ impl GuiApp {
                         self.update(Message::ZoomOut)
                     };
                 }
-                let (_vw, vh) = self.content_viewport();
-                let expected_h = self
-                    .current_handle
-                    .as_ref()
-                    .map_or(0.0, |(_, h, _)| (*h as f32 / 1.5) + 32.0);
-                let overflows_y = expected_h > vh + 4.0;
-                let (at_top, at_bottom) = match self.scroll_viewport {
-                    Some(vp) if (vp.content_bounds().height - expected_h).abs() < 24.0 => {
+                let (overflows_y, at_top, at_bottom) = match self.scroll_viewport {
+                    Some(vp) => {
+                        let overflows = vp.content_bounds().height > vp.bounds().height + 4.0;
                         let rel_y = vp.relative_offset().y;
-                        (rel_y <= 0.01, rel_y >= 0.99)
+                        (overflows, rel_y <= 0.01, rel_y >= 0.99)
                     }
-                    _ => (true, !overflows_y),
+                    None => {
+                        let (_vw, vh) = self.content_viewport();
+                        let expected_h = self
+                            .current_handle
+                            .as_ref()
+                            .map_or(0.0, |(w, h, _)| self.current_display_size(*w, *h).1 + 32.0);
+                        let overflows = expected_h > vh + 4.0;
+                        (overflows, true, !overflows)
+                    }
                 };
                 let want_next = dy < 0.0 && (!overflows_y || at_bottom);
                 let want_prev = dy > 0.0 && (!overflows_y || at_top);
@@ -844,6 +1004,7 @@ impl GuiApp {
                 Some(Message::WheelScrolled(delta))
             }
             Event::Window(window::Event::Resized(size)) => Some(Message::ViewportResized(size)),
+            Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
             Event::Window(window::Event::FileDropped(path)) => Some(Message::OpenPath(path)),
             _ => None,
         });
@@ -965,8 +1126,7 @@ impl GuiApp {
 
         let canvas_content: Element<'_, Message> =
             if let Some((w, h, ref handle)) = self.current_handle {
-                let display_w = (w as f32 / 1.5).max(100.0);
-                let display_h = (h as f32 / 1.5).max(100.0);
+                let (display_w, display_h) = self.current_display_size(w, h);
                 let content_w = (display_w + 32.0).max(vw);
                 let img = iced_image::Image::new(handle.clone())
                     .width(Length::Fixed(display_w))
@@ -1337,7 +1497,7 @@ mod tests {
                 page_index,
                 width: target_width,
                 height: target_width,
-                rgba: vec![255; (target_width * target_width * 4) as usize],
+                rgba: vec![255; (target_width * target_width * 4) as usize].into(),
             })
         }
         fn extract_page_text(&self, page_index: usize) -> Result<String, CoreError> {
@@ -1394,7 +1554,7 @@ mod tests {
                 page_index: 1,
                 width: 128,
                 height: 128,
-                rgba: vec![255; 128 * 128 * 4],
+                rgba: vec![255; 128 * 128 * 4].into(),
             }),
         });
         let _ = app.view();
@@ -1402,9 +1562,16 @@ mod tests {
         app.show_search = true;
         let _ = app.view();
 
-        // Search finds all 4 pages
+        // Async search completion updates matches and jumps to first hit
         let _ = app.update(Message::SearchInputChanged("hello".to_owned()));
         let _ = app.update(Message::SearchSubmit);
+        let search_id = app.search_gen;
+        let hits = MockBackend.search_document("hello").unwrap();
+        let _ = app.update(Message::SearchCompleted {
+            req_id: search_id,
+            query: "hello".to_owned(),
+            result: Ok(hits),
+        });
         assert_eq!(app.viewer.search_status(), (4, Some(0)));
         assert_eq!(app.viewer.current_page(), 0);
     }
@@ -1508,15 +1675,48 @@ mod tests {
         let _ = app.update(ctrl_f);
         assert!(app.show_search);
 
-        // First submit finds 4 matches (match 0); second submit on same query advances to match 1
+        // First submit starts async search; completing delivers 4 matches (match 0);
+        // second submit on same query advances synchronously to match 1
         let _ = app.update(Message::SearchInputChanged("hello".to_owned()));
         let _ = app.update(Message::SearchSubmit);
+        let search_id = app.search_gen;
+        let hits = MockBackend.search_document("hello").unwrap();
+        let _ = app.update(Message::SearchCompleted {
+            req_id: search_id,
+            query: "hello".to_owned(),
+            result: Ok(hits),
+        });
         assert_eq!(app.viewer.search_status(), (4, Some(0)));
         let _ = app.update(Message::SearchSubmit);
         assert_eq!(app.viewer.search_status(), (4, Some(1)));
 
-        // Deliver a tall zoomed-in page (3000px physical = 2000px logical > 736px viewport)
+        // Window unfocus resets stuck modifiers
+        let _ = app.update(Message::ModifiersChanged(Modifiers::CTRL));
+        assert!(app.modifiers.command());
+        let _ = app.update(Message::WindowUnfocused);
+        assert!(app.modifiers.is_empty());
+
+        // PageDown advances, Home/End are intentionally ignored
+        let _ = app.update(Message::GoToPage(1));
+        let _ = app.update(Message::KeyEvent {
+            key: Key::Named(Named::Home),
+            modified_key: Key::Named(Named::Home),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        assert_eq!(app.viewer.current_page(), 1);
+        let _ = app.update(Message::KeyEvent {
+            key: Key::Named(Named::PageDown),
+            modified_key: Key::Named(Named::PageDown),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        assert_eq!(app.viewer.current_page(), 2);
+
+        // Zoom in so page is taller than viewport; wheel down at top must NOT flip page
         let _ = app.update(Message::GoToPage(0));
+        let _ = app.update(Message::ZoomIn);
+        let _ = app.update(Message::ZoomIn);
         let valid_id = app.render_gen;
         let _ = app.update(Message::PageRendered {
             req_id: valid_id,
@@ -1526,10 +1726,9 @@ mod tests {
                 page_index: 0,
                 width: 2400,
                 height: 3000,
-                rgba: vec![255; 2400 * 3000 * 4],
+                rgba: vec![255; 2400 * 3000 * 4].into(),
             }),
         });
-        // Wheel down at top of a tall zoomed-in page must NOT flip to page 2
         let _ = app.update(Message::WheelScrolled(ScrollDelta::Lines {
             x: 0.0,
             y: -3.0,

@@ -3,6 +3,8 @@
 //! All viewer state, caching, search, and GUI code depend strictly on `PdfBackend`,
 //! keeping the Google PDFium implementation isolated and unit-testable with mocks.
 
+use std::sync::Arc;
+
 use crate::error::CoreError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -82,7 +84,13 @@ pub struct RenderedPage {
     pub page_index: usize,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
+}
+
+impl RenderedPage {
+    pub fn byte_len(&self) -> usize {
+        self.rgba.len()
+    }
 }
 
 /// Rectangle in normalized top-left page coordinates (`[0.0, 1.0]` on both axes).
@@ -131,11 +139,16 @@ impl NormalizedRect {
 }
 
 /// Merge overlapping or adjacent per-character rectangles that lie on the same text line
-/// into a single clean bounding box per line.
-pub fn merge_line_rects(rects: Vec<NormalizedRect>) -> Vec<NormalizedRect> {
+/// into a single clean bounding box per line, without merging across wide column gaps.
+pub fn merge_line_rects(mut rects: Vec<NormalizedRect>) -> Vec<NormalizedRect> {
+    rects.sort_by(|a, b| a.y0.total_cmp(&b.y0).then_with(|| a.x0.total_cmp(&b.x0)));
     let mut merged: Vec<NormalizedRect> = Vec::new();
     for rect in rects {
-        if let Some(existing) = merged.iter_mut().find(|m| same_text_line(**m, rect)) {
+        if let Some(existing) = merged
+            .iter_mut()
+            .rev()
+            .find(|m| same_text_line_and_close(**m, rect))
+        {
             *existing = existing.union(rect);
         } else {
             merged.push(rect);
@@ -144,11 +157,15 @@ pub fn merge_line_rects(rects: Vec<NormalizedRect>) -> Vec<NormalizedRect> {
     merged
 }
 
-fn same_text_line(a: NormalizedRect, b: NormalizedRect) -> bool {
+fn same_text_line_and_close(a: NormalizedRect, b: NormalizedRect) -> bool {
     let h_a = (a.y1 - a.y0).max(1e-6);
     let h_b = (b.y1 - b.y0).max(1e-6);
     let overlap_y = (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0);
-    overlap_y >= 0.4 * h_a.min(h_b)
+    if overlap_y < 0.4 * h_a.min(h_b) {
+        return false;
+    }
+    let gap_x = (b.x0 - a.x1).max(a.x0 - b.x1).max(0.0);
+    gap_x <= h_a.max(h_b) * 2.5
 }
 
 /// A single search match occurrence on a page, with one or more highlight rectangles
@@ -236,5 +253,26 @@ mod tests {
         assert!((merged[0].y0 - 0.199).abs() < 1e-5);
         assert!((merged[0].y1 - 0.231).abs() < 1e-5);
         assert!((merged[1].y0 - 0.26).abs() < 1e-5);
+    }
+
+    #[test]
+    fn merge_line_rects_does_not_merge_across_columns() {
+        let cols = vec![
+            NormalizedRect {
+                x0: 0.05,
+                y0: 0.20,
+                x1: 0.20,
+                y1: 0.23,
+            },
+            // Same Y band, far right column (gap = 0.40 >> 2.5 * 0.03)
+            NormalizedRect {
+                x0: 0.60,
+                y0: 0.20,
+                x1: 0.75,
+                y1: 0.23,
+            },
+        ];
+        let merged = merge_line_rects(cols);
+        assert_eq!(merged.len(), 2);
     }
 }

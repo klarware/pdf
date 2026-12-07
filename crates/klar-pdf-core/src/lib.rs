@@ -12,6 +12,7 @@ pub use backend::{
 pub use backends::PdfiumDocument;
 pub use error::CoreError;
 pub use password_store::{
-    KeyringPasswordStore, MemoryPasswordStore, PasswordStore, document_key_for_file,
+    KeyringPasswordStore, MemoryPasswordStore, PasswordStore, document_key_for_bytes,
+    document_key_for_file,
 };
 pub use viewer::{FitMode, PdfViewer};
