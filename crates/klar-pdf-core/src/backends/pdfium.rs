@@ -12,7 +12,7 @@ use pdfium_render::prelude::*;
 
 use crate::backend::{
     Bookmark, DocumentMetadata, NormalizedRect, PageSize, PdfBackend, RenderedPage, Rotation,
-    SearchHit,
+    SearchHit, merge_line_rects,
 };
 use crate::error::CoreError;
 
@@ -375,7 +375,10 @@ impl PdfBackend for PdfiumDocument {
                             rects.push(NormalizedRect { x0, y0, x1, y1 });
                         }
                     }
-                    hits.push(SearchHit { page_index, rects });
+                    hits.push(SearchHit {
+                        page_index,
+                        rects: merge_line_rects(rects),
+                    });
                 }
             }
             Ok(hits)

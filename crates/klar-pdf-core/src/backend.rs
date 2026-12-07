@@ -119,6 +119,36 @@ impl NormalizedRect {
             },
         }
     }
+    /// Union of two rectangles.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+}
+
+/// Merge overlapping or adjacent per-character rectangles that lie on the same text line
+/// into a single clean bounding box per line.
+pub fn merge_line_rects(rects: Vec<NormalizedRect>) -> Vec<NormalizedRect> {
+    let mut merged: Vec<NormalizedRect> = Vec::new();
+    for rect in rects {
+        if let Some(existing) = merged.iter_mut().find(|m| same_text_line(**m, rect)) {
+            *existing = existing.union(rect);
+        } else {
+            merged.push(rect);
+        }
+    }
+    merged
+}
+
+fn same_text_line(a: NormalizedRect, b: NormalizedRect) -> bool {
+    let h_a = (a.y1 - a.y0).max(1e-6);
+    let h_b = (b.y1 - b.y0).max(1e-6);
+    let overlap_y = (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0);
+    overlap_y >= 0.4 * h_a.min(h_b)
 }
 
 /// A single search match occurrence on a page, with one or more highlight rectangles
@@ -163,5 +193,48 @@ pub trait PdfBackend: Send + Sync {
             }
         }
         Ok(hits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_line_rects_unions_same_line_glyphs_and_keeps_separate_lines() {
+        let glyphs = vec![
+            NormalizedRect {
+                x0: 0.10,
+                y0: 0.20,
+                x1: 0.12,
+                y1: 0.23,
+            },
+            NormalizedRect {
+                x0: 0.115,
+                y0: 0.202,
+                x1: 0.14,
+                y1: 0.231,
+            },
+            NormalizedRect {
+                x0: 0.14,
+                y0: 0.199,
+                x1: 0.17,
+                y1: 0.23,
+            },
+            // Second wrapped line below
+            NormalizedRect {
+                x0: 0.10,
+                y0: 0.26,
+                x1: 0.15,
+                y1: 0.29,
+            },
+        ];
+        let merged = merge_line_rects(glyphs);
+        assert_eq!(merged.len(), 2);
+        assert!((merged[0].x0 - 0.10).abs() < 1e-5);
+        assert!((merged[0].x1 - 0.17).abs() < 1e-5);
+        assert!((merged[0].y0 - 0.199).abs() < 1e-5);
+        assert!((merged[0].y1 - 0.231).abs() < 1e-5);
+        assert!((merged[1].y0 - 0.26).abs() < 1e-5);
     }
 }

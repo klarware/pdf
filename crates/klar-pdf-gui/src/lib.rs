@@ -1146,9 +1146,9 @@ impl canvas::Program<Message> for HighlightOverlay {
             let rw = ((rect.x1 - rect.x0) * w + pad * 2.0).min(w - x).max(2.0);
             let rh = ((rect.y1 - rect.y0) * h + pad * 2.0).min(h - y).max(2.0);
             let fill = if is_active {
-                Color::from_rgba(1.0, 0.58, 0.0, 0.45)
+                Color::from_rgba(1.0, 0.58, 0.0, 0.34)
             } else {
-                Color::from_rgba(1.0, 0.92, 0.23, 0.35)
+                Color::from_rgba(1.0, 0.92, 0.23, 0.28)
             };
             frame.fill_rectangle(Point::new(x, y), Size::new(rw, rh), fill);
             if is_active {
