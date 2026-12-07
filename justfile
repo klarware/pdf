@@ -31,14 +31,7 @@ fetch-pdfium-linux:
 
 [windows]
 fetch-pdfium-win:
-    $dll = "target\pdfium\{{pdfium_ver}}\win-x64\bin\pdfium.dll"
-    if (Test-Path $dll) { exit 0 }
-    New-Item -ItemType Directory -Force -Path "target\pdfium\{{pdfium_ver}}\win-x64" | Out-Null
-    $tgz = "target\pdfium\{{pdfium_ver}}\pdfium-win-x64.tgz"
-    Invoke-WebRequest -Uri "https://github.com/bblanchon/pdfium-binaries/releases/download/{{pdfium_tag}}/pdfium-win-x64.tgz" -OutFile $tgz
-    $hash = (Get-FileHash -Algorithm SHA256 $tgz).Hash.ToLower()
-    if ($hash -ne "{{pdfium_win_sha}}") { Remove-Item $tgz -Force -ErrorAction SilentlyContinue; throw "SHA-256 mismatch: $hash" }
-    tar -xzf $tgz -C target\pdfium\{{pdfium_ver}}\win-x64 bin/pdfium.dll
+    @if (-not (Test-Path "target\pdfium\{{pdfium_ver}}\win-x64\bin\pdfium.dll")) { New-Item -ItemType Directory -Force -Path "target\pdfium\{{pdfium_ver}}\win-x64" | Out-Null; $tgz = "target\pdfium\{{pdfium_ver}}\pdfium-win-x64.tgz"; Invoke-WebRequest -Uri "https://github.com/bblanchon/pdfium-binaries/releases/download/{{pdfium_tag}}/pdfium-win-x64.tgz" -OutFile $tgz; $hash = (Get-FileHash -Algorithm SHA256 $tgz).Hash.ToLower(); if ($hash -ne "{{pdfium_win_sha}}") { Remove-Item $tgz -Force -ErrorAction SilentlyContinue; throw "SHA-256 mismatch: $hash" }; tar -xzf $tgz -C "target\pdfium\{{pdfium_ver}}\win-x64" bin/pdfium.dll }
 
 build:
     cargo build --workspace --all-targets
@@ -54,8 +47,7 @@ build-win-release: fetch-pdfium-win
 [windows]
 install: fetch-pdfium-win
     cargo install --path crates/klar-pdf
-    $binDir = Join-Path $env:USERPROFILE ".cargo\bin"
-    Copy-Item "target\pdfium\{{pdfium_ver}}\win-x64\bin\pdfium.dll" (Join-Path $binDir "pdfium.dll") -Force
+    Copy-Item "target\pdfium\{{pdfium_ver}}\win-x64\bin\pdfium.dll" (Join-Path $env:USERPROFILE ".cargo\bin\pdfium.dll") -Force
 
 [unix]
 install: fetch-pdfium-linux
