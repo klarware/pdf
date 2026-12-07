@@ -1,0 +1,11 @@
+[package]
+name = "klar-pdf-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform wgpu iced GUI frontend for Klar PDF"
+
+[dependencies]
+klar-pdf-core.workspace = true
+iced.workspace = true
+rfd.workspace = true

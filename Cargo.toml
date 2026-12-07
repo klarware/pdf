@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/klar-pdf-core",
+    "crates/klar-pdf-gui",
+    "crates/klar-pdf",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+klar-pdf-core = { path = "crates/klar-pdf-core" }
+klar-pdf-gui = { path = "crates/klar-pdf-gui" }
+thiserror = "2"
+pdfium-render = { version = "0.8", features = ["thread_safe"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "image", "tokio"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

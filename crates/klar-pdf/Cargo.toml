@@ -1,0 +1,11 @@
+[package]
+name = "klar-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Klar PDF — lightweight, zero-telemetry cross-platform PDF viewer powered by PDFium"
+
+[dependencies]
+klar-pdf-core.workspace = true
+klar-pdf-gui.workspace = true
+clap.workspace = true
