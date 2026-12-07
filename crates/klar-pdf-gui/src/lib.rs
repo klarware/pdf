@@ -793,11 +793,6 @@ impl GuiApp {
                         Key::Named(Named::PageUp) | Key::Named(Named::ArrowLeft) => {
                             return self.update(Message::PrevPage);
                         }
-                        Key::Named(Named::Home) => return self.update(Message::GoToPage(0)),
-                        Key::Named(Named::End) => {
-                            let last = self.viewer.page_count().saturating_sub(1);
-                            return self.update(Message::GoToPage(last));
-                        }
                         _ if is_char('r') => {
                             return if modifiers.shift() {
                                 self.update(Message::RotateCcw)
